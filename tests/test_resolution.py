@@ -89,11 +89,40 @@ class ResolutionTests(unittest.TestCase):
         scan.insert_text((20, 50), "Fine label", fontsize=8)
         self.assertGreater(pp._pp_adaptive_dpi(scan, 96), 96)
 
+    def test_same_detail_on_a4_and_wide_canvas(self):
+        with Image.new("RGB", (120, 80), "gray") as photo:
+            data = io.BytesIO()
+            photo.save(data, format="PNG")
+        for width, height in ((595, 842), (842, 595), (4000, 800)):
+            page = self.source.new_page(width=width, height=height)
+            page.insert_text((20, 50), "The same body text and image on three different paper sizes.", fontsize=16)
+            page.insert_image((20, 100, 140, 180), stream=data.getvalue())
+            self.assertEqual(pp._pp_adaptive_dpi(page, 96), 72)
+            page.insert_text((20, 300), "Small label", fontsize=7)
+            self.assertGreater(pp._pp_adaptive_dpi(page, 96), 96)
+
+    def test_vector_background_and_fine_lines(self):
+        self.page.draw_rect(self.page.rect, color=None, fill=(0.9, 0.9, 0.9))
+        self.page.insert_text((20, 180), "Enough native text to estimate a comfortable reading size.", fontsize=18)
+        self.assertEqual(pp._pp_adaptive_dpi(self.page, 96), 64)
+        for x in range(100, 180, 2):
+            self.page.draw_line((x, 250), (x, 310), color=(0, 0, 0), width=0.7)
+        self.assertEqual(pp._pp_adaptive_dpi(self.page, 96), 96)
+
+    def test_multi_image_scan_uses_finest_placement(self):
+        with Image.new("L", (100, 100), 240) as image:
+            data = io.BytesIO()
+            image.save(data, format="PNG")
+        self.page.insert_image((0, 0, 200, 200), stream=data.getvalue())
+        self.page.insert_image((200, 0, 300, 100), stream=data.getvalue())
+        self.assertEqual(pp._pp_adaptive_dpi(self.page, 96), 72)
+
     def test_blank_oversized_and_failed_probe_keep_baseline(self):
         self.assertEqual(pp._pp_adaptive_dpi(self.page, 96), 96)
         oversized = self.source.new_page(width=14_000, height=14_000)
         self.assertEqual(pp._pp_adaptive_dpi(oversized, 200, ocr=True), 200)
         page = Mock(rect=pymupdf.Rect(0, 0, 600, 800), derotation_matrix=pymupdf.Matrix(1, 1))
+        page.get_bboxlog.return_value = []
         page.get_texttrace.return_value = []
         page.get_pixmap.side_effect = RuntimeError("render failed")
         self.assertEqual(pp._pp_adaptive_dpi(page, 96), 96)

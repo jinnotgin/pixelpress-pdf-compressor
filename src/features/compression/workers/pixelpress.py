@@ -4,7 +4,7 @@ import math
 import os
 import zlib
 import pymupdf
-from PIL import Image, features
+from PIL import Image, ImageChops, features
 
 _PP_JOBS = {}
 # Keep peak RGB raster allocation comparable to the original 3072-square tiles.
@@ -452,6 +452,15 @@ def _pp_recover_bad_patterns(document, dpi, quality):
         raise
     return recovered, printed_pages, copied_links, skipped_links
 
+def _pp_stream_length(document, xref):
+    # Length can be an indirect integer. Reading it avoids copying a whole
+    # encoded photograph or transparency mask into the browser heap.
+    kind, value = document.xref_get_key(xref, "Length")
+    if kind == "xref":
+        value = document.xref_object(int(value.split()[0])).strip()
+    return int(value) if value.isdecimal() else 0
+
+
 def pp_analyze_page(job_id, page_index, include_complexity):
     job = _PP_JOBS[job_id]
     page = job["source"].load_page(int(page_index))
@@ -474,6 +483,7 @@ def pp_analyze_page(job_id, page_index, include_complexity):
         pass
 
     content_bytes = 0
+    image_bytes = 0
     if include_complexity:
         try:
             content_xrefs = set(page.get_contents() or [])
@@ -481,9 +491,9 @@ def pp_analyze_page(job_id, page_index, include_complexity):
                 if xobject and int(xobject[0]) > 0:
                     content_xrefs.add(int(xobject[0]))
             for xref in content_xrefs:
-                stream = job["source"].xref_stream_raw(int(xref))
-                if stream:
-                    content_bytes += len(stream)
+                content_bytes += _pp_stream_length(job["source"], int(xref))
+            image_refs = {ref for image in page.get_images() for ref in image[:2] if ref > 0}
+            image_bytes = sum(_pp_stream_length(job["source"], ref) for ref in image_refs)
         except Exception:
             pass
 
@@ -508,6 +518,7 @@ def pp_analyze_page(job_id, page_index, include_complexity):
         "hidden": has_hidden_text,
         "imageCoverage": round(image_coverage, 3),
         "contentBytes": content_bytes,
+        "imageBytes": image_bytes,
         "protected": protected,
     })
 
@@ -593,13 +604,26 @@ def _pp_native_text_sizes(page):
 
 def _pp_probe_fine_detail(page):
     """Look for repeated short dark strokes in a bounded grayscale preview."""
-    # On oversized pages a downscaled preview can erase the features we
-    # need to measure. Let the caller retain its baseline in that case.
-    zoom = min(1.0, 900 / max(page.rect.width, page.rect.height))
-    if zoom < 0.5:
-        return False
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom),
-                          colorspace=pymupdf.csGRAY, alpha=False)
+    # Sample at a fixed physical scale so adding margins or turning a page
+    # sideways cannot change the apparent thickness of a stroke. On large
+    # canvases these clips limit the work to three modest grayscale buffers.
+    rect = page.rect
+    width, height = min(rect.width, 512), min(rect.height, 512)
+    clips = set()
+    for fraction in (0.0, 0.5, 1.0):
+        x = rect.x0 + (rect.width - width) * fraction
+        y = rect.y0 + (rect.height - height) * fraction
+        bounds = (x, y, x + width, y + height)
+        if bounds in clips:
+            continue
+        clips.add(bounds)
+        pix = page.get_pixmap(clip=pymupdf.Rect(bounds), colorspace=pymupdf.csGRAY, alpha=False)
+        if _pp_has_short_strokes(pix):
+            return True
+    return False
+
+
+def _pp_has_short_strokes(pix):
     samples = pix.samples_mv
     columns_with_detail = 0
     for x in range(0, pix.width, 3):
@@ -610,7 +634,7 @@ def _pp_probe_fine_detail(page):
                 if start is None:
                     start = y
             elif start is not None:
-                if 2 <= y - start <= 7 * zoom:
+                if 2 <= y - start <= 7:
                     short_runs += 1
                 start = None
         if short_runs >= 3:
@@ -620,35 +644,89 @@ def _pp_probe_fine_detail(page):
     return False
 
 
+def _pp_image_density(page):
+    """Maximum displayed sample density across visible images, including tiled scans."""
+    visible = page.rect * page.derotation_matrix
+    density = 0
+    for info in page.get_image_info():
+        if not visible.intersects(pymupdf.Rect(info["bbox"])):
+            continue
+        a, b, c, d, _, _ = info["transform"]
+        # Map a single image pixel to page points. The shortest stretch
+        # (smallest singular value) accounts for rotation, skew and scaling.
+        a, b = a / info["width"], b / info["width"]
+        c, d = c / info["height"], d / info["height"]
+        norm = a*a + b*b + c*c + d*d
+        det = abs(a*d - b*c)
+        if not det:
+            return math.inf
+        longest = math.sqrt((norm + math.sqrt(max(0, norm*norm - 4*det*det))) / 2)
+        density = max(density, 72 * longest / det)
+    return density
+
+
+def _pp_vectors_survive(page, painting, dpi, reference_dpi):
+    """Check local contrast loss at representative vector marks before reducing DPI."""
+    paths = []
+    for kind, bounds in painting:
+        if kind in ("fill-path", "stroke-path"):
+            rect = (pymupdf.Rect(bounds) * page.rotation_matrix) & page.rect
+            if not rect.is_empty:
+                paths.append(rect)
+    if not paths:
+        return False
+    paths.sort(key=lambda rect: rect.get_area())
+    # Include edges as well as centres: a large hollow shape has no ink in its middle.
+    for index in sorted({0, len(paths) // 2, len(paths) - 1}):
+        rect = paths[index]
+        for point in (rect.tl, (rect.tl + rect.br) / 2):
+            radius = 96 * 72 / reference_dpi
+            clip = pymupdf.Rect(point.x - radius, point.y - radius,
+                                point.x + radius, point.y + radius) & page.rect
+            zoom = reference_dpi / 72
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, alpha=False)
+            if not pix.width or not pix.height:
+                continue
+            with Image.frombytes("RGB", (pix.width, pix.height), pix.samples) as original:
+                size = tuple(max(1, round(n * dpi / reference_dpi)) for n in original.size)
+                reduced = original.resize(size, Image.Resampling.LANCZOS)
+                restored = reduced.resize(original.size, Image.Resampling.BILINEAR)
+                difference = ImageChops.difference(original, restored)
+                # Reject even a short run of strongly degraded coloured pixels.
+                if any(sum(band.histogram()[48:]) >= 8 for band in difference.split()):
+                    return False
+    return True
+
+
 def _pp_adaptive_dpi(page, baseline, *, ocr=False):
     try:
         dominant, small, count = _pp_native_text_sizes(page)
+        target = 0
         if dominant is not None:
-            # Target pixels per em, with extra headroom for recognition.
             target = max((30 if ocr else 16) / dominant, (26 if ocr else 14) / small) * 72
             if target > baseline:
                 return min(math.ceil(target / 12) * 12, baseline * (1.5 if ocr else 2))
-            # Require substantial visible text before reducing resolution.
-            # A small heading alone is weak evidence about the rest of a page.
-            if (count >= 40 and not page.first_annot and not page.first_widget
-                    and all(kind in ("fill-text", "stroke-text", "ignore-text")
-                            for kind, _ in page.get_bboxlog())):
-                return max(1, math.ceil(target))
-        # An oversized page can simply be one modest scan placed very large.
-        # Use its actual sample density only when that image is the entire
-        # visible page. Allow 2x resampling for OCR on this low-density input.
-        if dominant is None and max(page.rect.width, page.rect.height) > 1800:
-            painting = [kind for kind, _ in page.get_bboxlog() if kind != "ignore-text"]
-            if painting == ["fill-image"] and not page.first_annot and not page.first_widget:
-                images = page.get_image_info()
-                if len(images) == 1:
-                    info = images[0]
-                    a, b, c, d, _, _ = info["transform"]
-                    coverage = (pymupdf.Rect(info["bbox"]) * page.rotation_matrix) & page.rect
-                    if coverage.get_area() >= 0.99 * page.rect.get_area():
-                        density = max(info["width"] / math.hypot(a, b),
-                                      info["height"] / math.hypot(c, d)) * 72
-                        return max(1, min(baseline, math.ceil(density * (2 if ocr else 1))))
+
+        if not page.first_annot and not page.first_widget:
+            painting = page.get_bboxlog()
+            kinds = {kind for kind, _ in painting if kind != "ignore-text"}
+            measured = {"fill-text", "stroke-text", "fill-image"}
+            vectors = {"fill-path", "stroke-path"}
+            if kinds and kinds <= measured | vectors and (count >= 40 or "fill-image" in kinds):
+                if "fill-image" in kinds:
+                    density = _pp_image_density(page)
+                    if not density:
+                        return baseline
+                    if dominant is None and ocr and _pp_probe_fine_detail(page):
+                        return math.ceil(baseline * 1.25)
+                    target = max(target, density * (2 if ocr else 1))
+                if target:
+                    dpi = max(1, min(baseline, math.ceil(target - 1e-8)))
+                    if not kinds & vectors or dpi >= baseline:
+                        return dpi
+                    if count >= 40 and _pp_vectors_survive(page, painting, dpi, baseline):
+                        return dpi
+                    return baseline
         if _pp_probe_fine_detail(page):
             return math.ceil(baseline * 1.25)
     except Exception:

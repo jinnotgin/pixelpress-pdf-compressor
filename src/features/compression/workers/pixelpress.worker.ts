@@ -521,7 +521,7 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
 
     const pageDecisions = analyses.map((analysis, page) => {
       const decision = explainPageStrategy(settings.strategy, analysis);
-      if (settings.preset !== 'auto' || decision.strategy !== 'flatten') return decision;
+      if (settings.strategy !== 'auto' || decision.strategy !== 'flatten') return decision;
       const plan = JSON.parse(callPython('pp_plan_flatten_page', id, page));
       if (plan.tiles === 1) return decision;
       return {

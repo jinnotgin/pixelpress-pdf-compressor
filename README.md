@@ -119,7 +119,8 @@ never include filenames, extracted text, page images, or PDF bytes.
   Recognition starts from 200 DPI and adjusts for page detail independently of the
   output resolution. Large pages may require overlapping OCR regions.
 - Auto and Figma estimate raster resolution per page using visible text size,
-  fine detail, and the pixel density of oversized single-image scans. Custom
+  fine detail, and the displayed pixel density of embedded images. On mixed pages,
+  sampled drawing details can veto a lower resolution. Custom
   flattening uses the selected DPI. Auto preserves native pages when flattening
   would require multiple regions. Explicit flattening splits only when the
   raster exceeds the pixel budget or maximum edge length.
