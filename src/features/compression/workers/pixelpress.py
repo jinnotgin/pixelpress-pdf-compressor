@@ -7,7 +7,9 @@ import pymupdf
 from PIL import Image, features
 
 _PP_JOBS = {}
-_PP_TILE_PX = 3072
+# Keep peak RGB raster allocation comparable to the original 3072-square tiles.
+_PP_MAX_FLATTEN_PIXELS = 3072 ** 2
+_PP_MAX_RENDER_EDGE = 16384
 _PP_MAX_OCR_PIXELS = 24_000_000
 # Recognition images are transient and never enter the output PDF. Keep
 # JPEG quality high to avoid sacrificing text recognition accuracy.
@@ -338,34 +340,43 @@ def _pp_copy_page_links(source_page, target_page):
             skipped += 1
     return copied, skipped
 
+def _pp_flatten_grid(page, zoom):
+    width = math.ceil(page.rect.width * zoom)
+    height = math.ceil(page.rect.height * zoom)
+    columns = max(1, math.ceil(width / _PP_MAX_RENDER_EDGE))
+    rows = max(1, math.ceil(height / _PP_MAX_RENDER_EDGE))
+    # Divisions are made on integer pixel boundaries, so edge tiles can be
+    # shorter without stretching the rest of the image.
+    while math.ceil(width / columns) * math.ceil(height / rows) > _PP_MAX_FLATTEN_PIXELS:
+        if width / columns >= height / rows:
+            columns += 1
+        else:
+            rows += 1
+    return columns, rows
+
+
+def _pp_flatten_clip(page, zoom, columns, rows, index):
+    width = math.ceil(page.rect.width * zoom)
+    height = math.ceil(page.rect.height * zoom)
+    y, x = divmod(index, columns)
+    return pymupdf.Rect((width * x // columns) / zoom, (height * y // rows) / zoom,
+                        (width * (x + 1) // columns) / zoom,
+                        (height * (y + 1) // rows) / zoom) & page.rect
+
+
 def _pp_append_printed_page(source_page, target_document, dpi, quality):
     """Render one malformed page as JPEG tiles and restore selectable text."""
     zoom = float(dpi) / 72.0
-    tiles_x = max(1, math.ceil(source_page.rect.width * zoom / _PP_TILE_PX))
-    tiles_y = max(1, math.ceil(source_page.rect.height * zoom / _PP_TILE_PX))
+    tiles_x, tiles_y = _pp_flatten_grid(source_page, zoom)
     target_page = target_document.new_page(
         width=source_page.rect.width,
         height=source_page.rect.height,
     )
-    for tile_y in range(tiles_y):
-        for tile_x in range(tiles_x):
-            clip = pymupdf.Rect(
-                tile_x * _PP_TILE_PX / zoom,
-                tile_y * _PP_TILE_PX / zoom,
-                min((tile_x + 1) * _PP_TILE_PX / zoom, source_page.rect.width),
-                min((tile_y + 1) * _PP_TILE_PX / zoom, source_page.rect.height),
-            )
-            if clip.is_empty:
-                continue
-            pix = source_page.get_pixmap(
-                matrix=pymupdf.Matrix(zoom, zoom),
-                clip=clip,
-                alpha=False,
-            )
-            target_page.insert_image(
-                clip,
-                stream=pix.tobytes(output="jpeg", jpg_quality=int(quality)),
-            )
+    for index in range(tiles_x * tiles_y):
+        clip = _pp_flatten_clip(source_page, zoom, tiles_x, tiles_y, index)
+        pix = source_page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, alpha=False)
+        target_page.insert_image(clip, stream=pix.tobytes(output="jpeg", jpg_quality=int(quality)),
+                                 keep_proportion=False)
     try:
         _pp_restore_text_layer(source_page, target_page)
     except Exception:
@@ -549,13 +560,129 @@ def _pp_restore_text_layer(source_page, target_page):
         writer.write_text(target_page, render_mode=3, overlay=True)
     return restored
 
+def _pp_native_text_sizes(page):
+    """Return dominant and small visible font sizes, weighted by character count."""
+    sizes = {}
+    visible = page.rect * page.derotation_matrix
+    for span in page.get_texttrace():
+        if span["type"] not in (0, 1) or span.get("opacity", 1) <= 0:
+            continue
+        if not visible.intersects(pymupdf.Rect(span["bbox"])):
+            continue
+        size = float(span["size"])
+        if not math.isfinite(size) or size <= 0:
+            continue
+        count = sum(chr(char[0]).isalnum() for char in span["chars"]
+                    if 0 <= char[0] <= 0x10FFFF)
+        if count:
+            bucket = max(0.25, round(size * 4) / 4)
+            sizes[bucket] = sizes.get(bucket, 0) + count
+    total = sum(sizes.values())
+    if not total:
+        return None, None, 0
+
+    # Even a short label can need extra detail. Discount isolated glyphs
+    # when there is stronger evidence elsewhere on the page.
+    seen = 0
+    for size, count in sorted(sizes.items()):
+        seen += count
+        if seen >= min(3, total) or seen >= total * 0.10:
+            dominant = max(sizes, key=sizes.get)
+            return dominant, size, total
+
+
+def _pp_probe_fine_detail(page):
+    """Look for repeated short dark strokes in a bounded grayscale preview."""
+    # On oversized pages a downscaled preview can erase the features we
+    # need to measure. Let the caller retain its baseline in that case.
+    zoom = min(1.0, 900 / max(page.rect.width, page.rect.height))
+    if zoom < 0.5:
+        return False
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom),
+                          colorspace=pymupdf.csGRAY, alpha=False)
+    samples = pix.samples_mv
+    columns_with_detail = 0
+    for x in range(0, pix.width, 3):
+        short_runs = 0
+        start = None
+        for y in range(pix.height):
+            if samples[y * pix.stride + x] < 128:
+                if start is None:
+                    start = y
+            elif start is not None:
+                if 2 <= y - start <= 7 * zoom:
+                    short_runs += 1
+                start = None
+        if short_runs >= 3:
+            columns_with_detail += 1
+            if columns_with_detail >= 4:
+                return True
+    return False
+
+
+def _pp_adaptive_dpi(page, baseline, *, ocr=False):
+    try:
+        dominant, small, count = _pp_native_text_sizes(page)
+        if dominant is not None:
+            # Target pixels per em, with extra headroom for recognition.
+            target = max((30 if ocr else 16) / dominant, (26 if ocr else 14) / small) * 72
+            if target > baseline:
+                return min(math.ceil(target / 12) * 12, baseline * (1.5 if ocr else 2))
+            # Require substantial visible text before reducing resolution.
+            # A small heading alone is weak evidence about the rest of a page.
+            if (count >= 40 and not page.first_annot and not page.first_widget
+                    and all(kind in ("fill-text", "stroke-text", "ignore-text")
+                            for kind, _ in page.get_bboxlog())):
+                return max(1, math.ceil(target))
+        # An oversized page can simply be one modest scan placed very large.
+        # Use its actual sample density only when that image is the entire
+        # visible page. Allow 2x resampling for OCR on this low-density input.
+        if dominant is None and max(page.rect.width, page.rect.height) > 1800:
+            painting = [kind for kind, _ in page.get_bboxlog() if kind != "ignore-text"]
+            if painting == ["fill-image"] and not page.first_annot and not page.first_widget:
+                images = page.get_image_info()
+                if len(images) == 1:
+                    info = images[0]
+                    a, b, c, d, _, _ = info["transform"]
+                    coverage = (pymupdf.Rect(info["bbox"]) * page.rotation_matrix) & page.rect
+                    if coverage.get_area() >= 0.99 * page.rect.get_area():
+                        density = max(info["width"] / math.hypot(a, b),
+                                      info["height"] / math.hypot(c, d)) * 72
+                        return max(1, min(baseline, math.ceil(density * (2 if ocr else 1))))
+        if _pp_probe_fine_detail(page):
+            return math.ceil(baseline * 1.25)
+    except Exception:
+        # The original render settings remain usable if analysis fails.
+        pass
+    return baseline
+
+
+def _pp_flatten_plan(job, page):
+    settings = job["settings"]
+    zoom = (_pp_adaptive_dpi(page, int(settings["flattenDpi"]))
+            if settings.get("preset") in ("auto", "figma")
+            else int(settings["flattenDpi"])) / 72.0
+    tiles_x, tiles_y = _pp_flatten_grid(page, zoom)
+    return {"dpi": zoom * 72, "width": math.ceil(page.rect.width * zoom),
+            "height": math.ceil(page.rect.height * zoom), "columns": tiles_x,
+            "rows": tiles_y, "tiles": tiles_x * tiles_y}
+
+
+def pp_plan_flatten_page(job_id, page_index):
+    job = _PP_JOBS[job_id]
+    page = job["source"].load_page(int(page_index))
+    plan = _pp_flatten_plan(job, page)
+    job.setdefault("flatten_plans", {})[int(page_index)] = plan
+    return json.dumps(plan)
+
+
 def pp_begin_flatten_page(job_id, page_index):
     job = _PP_JOBS[job_id]
     page = job["source"].load_page(int(page_index))
     settings = job["settings"]
-    zoom = int(settings["flattenDpi"]) / 72.0
-    tiles_x = max(1, math.ceil(page.rect.width * zoom / _PP_TILE_PX))
-    tiles_y = max(1, math.ceil(page.rect.height * zoom / _PP_TILE_PX))
+    plan = job.get("flatten_plans", {}).pop(int(page_index), None) or _pp_flatten_plan(job, page)
+    zoom = plan["dpi"] / 72
+    tiles_x, tiles_y = plan["columns"], plan["rows"]
     job["flatten"] = {
         "page_index": int(page_index),
         "page": page,
@@ -565,25 +692,17 @@ def pp_begin_flatten_page(job_id, page_index):
         "tiles_x": tiles_x,
         "tiles_y": tiles_y,
     }
-    return json.dumps({"tiles": tiles_x * tiles_y})
+    return json.dumps(plan)
 
 def pp_flatten_tile(job_id, tile_index):
     state = _PP_JOBS[job_id]["flatten"]
     zoom = state["zoom"]
     page = state["page"]
-    index = int(tile_index)
-    tile_x = index % state["tiles_x"]
-    tile_y = index // state["tiles_x"]
-    clip = pymupdf.Rect(
-        tile_x * _PP_TILE_PX / zoom,
-        tile_y * _PP_TILE_PX / zoom,
-        min((tile_x + 1) * _PP_TILE_PX / zoom, page.rect.width),
-        min((tile_y + 1) * _PP_TILE_PX / zoom, page.rect.height),
-    )
+    clip = _pp_flatten_clip(page, zoom, state["tiles_x"], state["tiles_y"], int(tile_index))
     if clip.is_empty:
         return False
     pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, alpha=False)
-    state["target"].insert_image(clip, stream=pix.tobytes(output="jpeg", jpg_quality=state["quality"]))
+    state["target"].insert_image(clip, stream=pix.tobytes(output="jpeg", jpg_quality=state["quality"]), keep_proportion=False)
     return True
 
 def pp_finish_flatten_page(job_id, restore_text):
@@ -602,11 +721,12 @@ def pp_begin_ocr(job_id, page_index, dpi):
     """
     job = _PP_JOBS[job_id]
     page = job["source"].load_page(int(page_index))
-    zoom = float(dpi) / 72.0
+    dpi = _pp_adaptive_dpi(page, float(dpi), ocr=True)
+    zoom = dpi / 72.0
     width = math.ceil(page.rect.width * zoom)
     height = math.ceil(page.rect.height * zoom)
     # Keep an ordinary page whole; large pages use ~21 MP tiles at most.
-    whole = width * height <= _PP_MAX_OCR_PIXELS
+    whole = width * height <= _PP_MAX_OCR_PIXELS and max(width, height) <= _PP_MAX_RENDER_EDGE
     core_px = 4096
     nx = 1 if whole else max(1, math.ceil(width / core_px))
     ny = 1 if whole else max(1, math.ceil(height / core_px))

@@ -116,8 +116,13 @@ never include filenames, extracted text, page images, or PDF bytes.
   to in-memory transfer and the UI shows `Ready (M)`.
 - OCR supports English, Simplified Chinese, Traditional Chinese, Malay, and Tamil. It runs solely on pages without usable selectable text.
 - OCR adds an invisible searchable-text layer while preserving the page image.
-  It runs at 200 DPI and may tile large pages; complex layouts can affect reading
-  order and accuracy.
+  Recognition starts from 200 DPI and adjusts for page detail independently of the
+  output resolution. Large pages may require overlapping OCR regions.
+- Auto and Figma estimate raster resolution per page using visible text size,
+  fine detail, and the pixel density of oversized single-image scans. Custom
+  flattening uses the selected DPI. Auto preserves native pages when flattening
+  would require multiple regions. Explicit flattening splits only when the
+  raster exceeds the pixel budget or maximum edge length.
 - Embedded images are processed once per shared image. Complete candidates are
   constructed and saved by PyMuPDF/Pillow, imported, and copied using the same
   documented `xref_copy` operation used by `Page.replace_image`. No `/Image`

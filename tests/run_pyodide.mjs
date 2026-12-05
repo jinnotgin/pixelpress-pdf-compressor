@@ -20,6 +20,8 @@ for (const file of [
   'src/features/compression/workers/pixelpress.py',
   'tests/test_image_rewrite.py',
   'tests/test_finalize_stages.py',
+  'tests/test_ocr.py',
+  'tests/test_resolution.py',
 ]) {
   const destination = `/workspace/${file}`;
   py.FS.mkdirTree(path.posix.dirname(destination));
@@ -29,7 +31,7 @@ const success = py.runPython(`
 import unittest, sys, pymupdf
 sys.path.insert(0, '/workspace/tests')
 print('PyMuPDF / MuPDF:', pymupdf.version)
-suite = unittest.TestLoader().loadTestsFromNames(['test_image_rewrite', 'test_finalize_stages'])
+suite = unittest.TestLoader().loadTestsFromNames(['test_image_rewrite', 'test_finalize_stages', 'test_ocr', 'test_resolution'])
 unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
 `);
 if (!success) process.exitCode = 1;

@@ -519,9 +519,17 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
       analyses.push(analysis);
     }
 
-    const pageDecisions = analyses.map((analysis) =>
-      explainPageStrategy(settings.strategy, analysis),
-    );
+    const pageDecisions = analyses.map((analysis, page) => {
+      const decision = explainPageStrategy(settings.strategy, analysis);
+      if (settings.preset !== 'auto' || decision.strategy !== 'flatten') return decision;
+      const plan = JSON.parse(callPython('pp_plan_flatten_page', id, page));
+      if (plan.tiles === 1) return decision;
+      return {
+        ...decision,
+        strategy: 'optimize' as const,
+        reason: `Preserved native detail because flattening at ${Math.round(plan.dpi)} DPI would require ${plan.tiles} regions (${plan.width} × ${plan.height} pixels).`,
+      };
+    });
     const pageStrategies = pageDecisions.map((decision) => decision.strategy);
     const needsOcr = analyses.map(
       (analysis) => settings.recognizeText && !fallbacks.includes('skip-ocr') && !analysis.usable,
@@ -620,7 +628,8 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
               pagesEnd,
             ),
             message:
-              flatten.tiles > 1 ? `${label} · region ${tile + 1} of ${flatten.tiles}` : label,
+              `${label} · ${Math.round(flatten.dpi)} DPI` +
+              (flatten.tiles > 1 ? ` · region ${tile + 1} of ${flatten.tiles}` : ''),
           });
         }
         callPython('pp_finish_flatten_page', id, analysis.usable);
@@ -649,7 +658,9 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
           pagesEnd,
           settings.ocrLanguage,
         );
+        fatalRiskPhase = 'ocr-render';
         const plan = JSON.parse(callPython('pp_begin_ocr', id, page, OCR_RENDER_DPI));
+        fatalRiskPhase = null;
         await recognizer.setParameters({
           user_defined_dpi: String(plan.dpi),
         });
@@ -673,7 +684,8 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
               shareBeforeOcr + ((1 - shareBeforeOcr) * tile) / plan.tiles,
               pagesEnd,
             ),
-            message: `Reading text · page ${page + 1} of ${pages} · region ${tile + 1} of ${plan.tiles}`,
+            message: `Reading text · page ${page + 1} of ${pages} · ${plan.dpi} DPI` +
+              (plan.tiles > 1 ? ` · region ${tile + 1} of ${plan.tiles}` : ''),
           });
           try {
             fatalRiskPhase = 'ocr-render';

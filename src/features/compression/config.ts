@@ -23,7 +23,7 @@ export const PYODIDE_MODULE_URL = 'https://cdn.jsdelivr.net/npm/pyodide@314.0.6/
 export const TESSERACT_MODULE_URL =
   'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.esm.min.js';
 
-/** Recognition-only resolution. Large pages use overlapping tiles; OCR never
+/** Baseline recognition resolution. Large pages use overlapping tiles; OCR never
  * supplies or resizes the final page image. */
 export const OCR_RENDER_DPI = 200;
 

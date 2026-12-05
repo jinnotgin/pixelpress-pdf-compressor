@@ -107,6 +107,28 @@ class OcrTests(unittest.TestCase):
             self.assertLessEqual((clip.width*state['zoom']+2)*(clip.height*state['zoom']+2),
                                  pp._PP_MAX_OCR_PIXELS)
 
+    def test_long_custom_page_is_one_image_with_requested_resolution(self):
+        job = self.open_page(width=600, height=3000)
+        job['settings'].update(preset='custom', flattenDpi=96)
+        plan = json.loads(pp.pp_begin_flatten_page('job', 0))
+        self.assertEqual(plan['tiles'], 1)
+        pp.pp_flatten_tile('job', 0)
+        image = job['output'][-1].get_images()[0]
+        self.assertEqual(image[2:4], (800, 4000))
+
+    def test_flatten_grid_covers_dense_page_with_bounded_renders(self):
+        page = self.open_page(width=3300, height=4200)['source'][0]
+        zoom = 2.5
+        columns, rows = pp._pp_flatten_grid(page, zoom)
+        self.assertGreater(columns * rows, 1)
+        area = 0
+        for index in range(columns * rows):
+            clip = pp._pp_flatten_clip(page, zoom, columns, rows, index)
+            area += clip.get_area()
+            pixels = (clip * pymupdf.Matrix(zoom, zoom)).irect
+            self.assertLessEqual(pixels.width * pixels.height, pp._PP_MAX_FLATTEN_PIXELS)
+        self.assertAlmostEqual(area, page.rect.get_area(), delta=2)
+
     def test_flatten_output_obeys_requested_dpi(self):
         job = self.open_page()
         widths = []
@@ -130,7 +152,7 @@ class OcrTests(unittest.TestCase):
         job = self.open_page(width=3300, height=1000)
         for x, label in [(1055, 'BoundaryOne'), (2155, 'BoundaryTwo')]:
             job['source'][0].insert_text((x, 300), label, fontsize=20)
-        pix = job['source'][0].get_pixmap()
+        pix = job['source'][0].get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5))
         scan = pymupdf.open()
         scan.new_page(width=3300, height=1000).insert_image(
             pymupdf.Rect(0,0,3300,1000), pixmap=pix)
