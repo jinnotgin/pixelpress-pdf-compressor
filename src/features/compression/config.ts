@@ -1,7 +1,7 @@
 import { type ImageDetail, type JobStatus, type OcrLanguage } from './types';
 
 /** Hard upload ceiling per file. */
-export const MAX_FILE_BYTES = 250 * 1024 * 1024;
+export const MAX_FILE_BYTES = 1024 * 1024 * 1024;
 
 /** How long finished results are kept in the Origin Private File System. */
 export const HISTORY_MAX_AGE_DAYS = 30;
@@ -9,7 +9,7 @@ export const HISTORY_MAX_AGE_MS = HISTORY_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 
 /** Plain-language explanation shown when the source file is the safest result. */
 export const ORIGINAL_KEPT_WARNING =
-  'PixelPress could not safely make this file smaller, so it kept the original.';
+  "Kept the original because compressing it wouldn't make it smaller.";
 
 /** Streaming chunk size for OPFS / WORKERFS reads and writes. */
 export const OPFS_CHUNK_SIZE = 4 * 1024 * 1024;

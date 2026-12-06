@@ -192,7 +192,7 @@ export function SettingsPanel({
                 />
                 <span className="check-copy">
                   <strong>Recognise missing text</strong>
-                  <span>If a page has no selectable text, apply text recognition processing to make it searchable.</span>
+                  <span>Scan image-only pages so their text can be selected and searched.</span>
                 </span>
               </label>
               <label className={`language-control ${settings.recognizeText ? '' : 'disabled-copy'}`}>

@@ -1,10 +1,11 @@
+import hashlib
 import io
 import json
 import math
 import os
 import zlib
 import pymupdf
-from PIL import Image, ImageChops, features
+from PIL import Image, ImageChops, ImageFilter, features
 
 _PP_JOBS = {}
 # Keep peak RGB raster allocation comparable to the original 3072-square tiles.
@@ -157,7 +158,22 @@ def _pp_plan_images(document, dpi):
     # Inspect every placement before replacing anything: replacement is global,
     # and a shared image must retain enough pixels for its largest placement.
     for page in document:
-        for image in page.get_images(full=True):
+        page_images = page.get_images(full=True)
+        if not page_images:
+            continue
+        page_scale = _pp_page_dpi_scale(page)
+        dpis_by_key = {}
+        for info in page.get_image_info(xrefs=False):
+            a, b, c, d, _, _ = info["transform"]
+            width = math.hypot(a, b)
+            height = math.hypot(c, d)
+            if width > 0 and height > 0:
+                key = (info["width"], info["height"], info["bpc"], bool(info["has-mask"]))
+                dpis_by_key.setdefault(key, []).append(
+                    min(info["width"] * 72 / width / page_scale,
+                        info["height"] * 72 / height / page_scale)
+                )
+        for image in page_images:
             embedded += 1
             xref, smask = image[:2]
             if smask:
@@ -182,14 +198,10 @@ def _pp_plan_images(document, dpi):
                     continue
                 images[xref] = {"xref": xref, "page": page.number, "smask": smask,
                                 "dpi": math.inf}
-            info = images[xref]
-            for _, transform in page.get_image_rects(xref, transform=True):
-                width = math.hypot(transform.a, transform.b)
-                height = math.hypot(transform.c, transform.d)
-                if width > 0 and height > 0:
-                    info["dpi"] = min(info["dpi"],
-                                      image[2] * 72 / width,
-                                      image[3] * 72 / height)
+            key = (image[2], image[3], image[4], bool(smask))
+            dpis = dpis_by_key.get(key)
+            if dpis:
+                images[xref]["dpi"] = min(images[xref]["dpi"], min(dpis))
 
     # A soft mask only surfaces on the page that uses it, so eligibility can
     # only be decided once every page has been walked.
@@ -205,9 +217,146 @@ def _pp_plan_images(document, dpi):
     return {"images": eligible, "embedded": embedded}
 
 
-def _pp_rewrite_image(document, info, dpi, quality):
+def _pp_gray_extrema(pix):
+    """Return (min, max) grayscale sample values using bounded-size strips."""
+    if not pix.width or not pix.height:
+        return 0, 255
+    samples = pix.samples_mv
+    low, high = 255, 0
+    rows = max(1, 1_048_576 // max(1, pix.stride))
+    for y in range(0, pix.height, rows):
+        end = min(y + rows, pix.height)
+        if pix.stride == pix.width:
+            chunk = bytes(samples[y * pix.stride : end * pix.stride])
+        else:
+            chunk = b"".join(
+                bytes(samples[row * pix.stride : row * pix.stride + pix.width])
+                for row in range(y, end)
+            )
+        with Image.frombytes("L", (pix.width, end - y), chunk) as strip:
+            strip_low, strip_high = strip.getextrema()
+        low = min(low, strip_low)
+        high = max(high, strip_high)
+        if low == 0 and high == 255:
+            break
+    return low, high
+
+
+def _pp_page_dpi_scale(page):
+    """Reading-scale factor for pages built in oversized PDF coordinates."""
+    try:
+        dominant, small, count = _pp_native_text_sizes(page)
+    except Exception:
+        return 1.0
+    if dominant is None or count < 40:
+        return 1.0
+    text_dpi = max(16 / dominant, 14 / small) * 72
+    return text_dpi / 96.0 if text_dpi <= 48 else 1.0
+
+
+def _pp_is_smooth_translucent(pix, mask, factor):
+    """Verify via bounded strips that extra shrinking preserves a faint layer."""
+    step = 1 << factor
+    w, h = mask.width, mask.height
+    if w // step < 32 or h // step < 32:
+        return False
+    strip_h = max(step * 4, (min(h, 64) // step) * step)
+    if h <= strip_h * 5:
+        ys = [0]
+        strip_h = (h // step) * step
+    else:
+        span = h - strip_h
+        ys = sorted({round(span * frac) for frac in (0.0, 0.25, 0.5, 0.75, 1.0)})
+    if strip_h < step:
+        return False
+    m_mv = mask.samples_mv
+    c_mv = pix.samples_mv
+    c_mode = "L" if pix.n == 1 else "RGB"
+    sw = (w // step) * step
+    for y0 in ys:
+        sh = ((min(h, y0 + strip_h) - y0) // step) * step
+        if sh < step:
+            continue
+        if mask.stride == w:
+            m_bytes = bytes(m_mv[y0 * mask.stride : (y0 + sh) * mask.stride])
+        else:
+            m_bytes = b"".join(
+                bytes(m_mv[r * mask.stride : r * mask.stride + w])
+                for r in range(y0, y0 + sh)
+            )
+        if pix.stride == w * pix.n:
+            c_bytes = bytes(c_mv[y0 * pix.stride : (y0 + sh) * pix.stride])
+        else:
+            c_bytes = b"".join(
+                bytes(c_mv[r * pix.stride : r * pix.stride + w * pix.n])
+                for r in range(y0, y0 + sh)
+            )
+        with Image.frombytes("L", (w, sh), m_bytes) as mim_raw:
+            mim = mim_raw.crop((0, 0, sw, sh)) if sw != w else mim_raw
+            up_m = (
+                mim.resize((sw // step, sh // step), Image.Resampling.BILINEAR)
+                .resize((sw, sh), Image.Resampling.BILINEAR)
+            )
+            mdiff = ImageChops.difference(mim, up_m)
+            if mdiff.getextrema()[1] > 6 or sum(mdiff.histogram()[4:]) / (sw * sh) > 0.005:
+                return False
+            with Image.frombytes(c_mode, (w, sh), c_bytes) as cim_raw:
+                cim = cim_raw.crop((0, 0, sw, sh)) if sw != w else cim_raw
+                if c_mode == "L":
+                    pre = ImageChops.multiply(cim, mim)
+                else:
+                    pre = Image.merge("RGB", [ImageChops.multiply(b, mim) for b in cim.split()])
+                up_c = (
+                    pre.resize((sw // step, sh // step), Image.Resampling.BILINEAR)
+                    .resize((sw, sh), Image.Resampling.BILINEAR)
+                )
+                cdiff = ImageChops.difference(pre, up_c)
+                for band in cdiff.split():
+                    if band.getextrema()[1] > 4 or sum(band.histogram()[3:]) / (sw * sh) > 0.005:
+                        return False
+    return True
+
+
+def _pp_image_cache_key(document, info, dpi):
+    """Content and placement key so duplicate streams reuse rewritten candidates."""
+    if info.get("shared_mask"):
+        return None
+    xref = info["xref"]
+    smask = info["smask"]
+    effective_dpi = info["dpi"]
+    factor = 0
+    threshold = max(int(dpi) + 1, round(int(dpi) * 1.15))
+    if effective_dpi >= threshold:
+        while effective_dpi / (2 ** (factor + 1)) > dpi:
+            factor += 1
+
+    def sig(ref):
+        return (
+            document.xref_get_key(ref, "Width")[1],
+            document.xref_get_key(ref, "Height")[1],
+            document.xref_get_key(ref, "BitsPerComponent")[1],
+            document.xref_get_key(ref, "ColorSpace")[1],
+            document.xref_get_key(ref, "Filter")[1].replace(" ", ""),
+            document.xref_get_key(ref, "Decode")[1],
+            document.xref_get_key(ref, "DecodeParms")[1],
+            hashlib.blake2b(document.xref_stream_raw(ref), digest_size=16).digest(),
+        )
+
+    return (factor, sig(xref), sig(smask) if smask else None)
+
+
+def _pp_rewrite_image(document, info, dpi, quality, cache=None):
     """Shrink and recompress one planned raster. False means it was left alone."""
     xref = info["xref"]
+    cache_key = None
+    if cache is not None:
+        cache_key = _pp_image_cache_key(document, info, dpi)
+        if cache_key is not None and cache_key in cache:
+            cached_xref = cache[cache_key]
+            if cached_xref is None:
+                return False
+            document.xref_copy(cached_xref, xref)
+            return True
     effective_dpi = info["dpi"]
     pix = pymupdf.Pixmap(document, xref)
     if pix.colorspace is None:
@@ -215,16 +364,32 @@ def _pp_rewrite_image(document, info, dpi, quality):
     if pix.alpha:
         # Embedded alpha needs separate treatment (e.g. JPEG 2000).
         return False
+    orig_filter = document.xref_get_key(xref, "Filter")[1].replace(" ", "")
+    orig_colorspace = document.xref_get_key(xref, "ColorSpace")[1]
+    orig_decode = document.xref_get_key(xref, "Decode")[0]
+    raw_jpeg_passthrough = (
+        orig_filter in ("/DCTDecode", "[/DCTDecode]")
+        and orig_colorspace in ("/DeviceRGB", "/DeviceGray")
+        and orig_decode == "null"
+    )
     # Resolve ICC / CMYK colours before classification, retaining grayscale.
     pix = pymupdf.Pixmap(pymupdf.csGRAY if pix.colorspace.n == 1 else pymupdf.csRGB, pix)
     image_kind = _pp_image_kind(pix)
     if image_kind != "color" and pix.colorspace.n != 1:
         pix = pymupdf.Pixmap(pymupdf.csGRAY, pix)
     mask = None
+    mask_bytes = 0
+    max_alpha = 255
+    dropped_opaque_mask = False
     if info["smask"]:
         mask = pymupdf.Pixmap(document, info["smask"])
         if (mask.width, mask.height) != (pix.width, pix.height) or mask.n != 1:
             return False
+        mask_bytes = _pp_stream_length(document, info["smask"])
+        min_alpha, max_alpha = _pp_gray_extrema(mask)
+        if min_alpha == 255:
+            mask = None
+            dropped_opaque_mask = True
     factor = 0
     threshold = max(int(dpi) + 1, round(int(dpi) * 1.15))
     # Keep black/white line art at its original resolution and never threshold
@@ -232,6 +397,14 @@ def _pp_rewrite_image(document, info, dpi, quality):
     if image_kind != "bitonal" and effective_dpi >= threshold:
         while effective_dpi / (2 ** (factor + 1)) > dpi:
             factor += 1
+    # Smooth faint translucent layers (e.g. blurred shadows or glows) can shrink
+    # further when bounded strip sampling confirms negligible visible error.
+    if mask is not None and image_kind != "bitonal" and max_alpha <= 48 and mask_bytes >= 65_536:
+        for candidate_factor in range(factor + 1, min(factor + 3, 4)):
+            if _pp_is_smooth_translucent(pix, mask, candidate_factor):
+                factor = candidate_factor
+            else:
+                break
     original_size = _pp_image_storage(document, xref,
                                       include_mask=not info.get("shared_mask", False))
     # Only retain the best candidate, keeping transient memory bounded.
@@ -253,43 +426,68 @@ def _pp_rewrite_image(document, info, dpi, quality):
         elif candidate["size"] * 1.10 < best["size"]:
             best = candidate
 
-    extra_codecs = pix.width * pix.height <= _PP_MAX_CODEC_PIXELS
+    orig_pixels = pix.width * pix.height
     if mask is not None:
         if factor:
-            # Premultiply before shrinking to avoid coloured fringes at alpha
-            # edges; PNG export restores straight colour for JPEG encoding.
-            combined = pymupdf.Pixmap(pix, mask)
-            combined.shrink(factor)
-            png = combined.tobytes("png")
-            consider(_pp_image_candidate({"stream": png}))
-            if extra_codecs and image_kind != "bitonal":
-                with Image.open(io.BytesIO(png)) as rgba:
-                    alpha = io.BytesIO()
-                    with rgba.getchannel("A") as channel:
-                        channel.save(alpha, format="PNG")
-                    jpeg = io.BytesIO()
-                    # Full chroma is deliberate, unlike the opaque paths that
-                    # take MuPDF's 4:2:0 default. Straight colour is meaningless
-                    # where alpha is zero, and a 4:2:0 sample straddling the
-                    # boundary mixes it into visible edge pixels, rimming the
-                    # cut-out. Measured on a hard-edged shape, 4:2:0 doubles
-                    # mean edge error (20.2 vs 10.3) and leaves the interior
-                    # alone; full chroma costs well under 1% of output size.
-                    with rgba.convert("L" if image_kind == "gray" else "RGB") as color:
-                        color.save(jpeg, format="JPEG", quality=int(quality), subsampling=0)
-                consider(_pp_image_candidate({"stream": jpeg.getvalue(),
-                                               "mask": alpha.getvalue()}, lossless=False))
+            if orig_pixels <= _PP_MAX_CODEC_PIXELS:
+                # Premultiply before shrinking to avoid coloured fringes at alpha
+                # edges; PNG export restores straight colour for JPEG encoding.
+                combined = pymupdf.Pixmap(pix, mask)
+                combined.shrink(factor)
+                png = combined.tobytes("png")
+                combined_pixels = combined.width * combined.height
+                del combined
+                consider(_pp_image_candidate({"stream": png}))
+                if image_kind != "bitonal" and combined_pixels <= _PP_MAX_CODEC_PIXELS:
+                    with Image.open(io.BytesIO(png)) as rgba:
+                        alpha = io.BytesIO()
+                        with rgba.getchannel("A") as channel:
+                            channel.save(alpha, format="PNG")
+                        jpeg = io.BytesIO()
+                        # Full chroma is deliberate, unlike the opaque paths that
+                        # take MuPDF's 4:2:0 default. Straight colour is meaningless
+                        # where alpha is zero, and a 4:2:0 sample straddling the
+                        # boundary mixes it into visible edge pixels, rimming the
+                        # cut-out. Measured on a hard-edged shape, 4:2:0 doubles
+                        # mean edge error (20.2 vs 10.3) and leaves the interior
+                        # alone; full chroma costs well under 1% of output size.
+                        with rgba.convert("L" if image_kind == "gray" else "RGB") as color:
+                            color.save(jpeg, format="JPEG", quality=int(quality), subsampling=0)
+                    consider(_pp_image_candidate({"stream": jpeg.getvalue(),
+                                                   "mask": alpha.getvalue()}, lossless=False))
+            else:
+                # Avoid allocating a >96 MB RGBA buffer on >24 MP masked layers.
+                pix = pymupdf.Pixmap(pix, 0)
+                pix.shrink(factor)
+                mask = pymupdf.Pixmap(mask, 0)
+                mask.shrink(factor)
+                alpha = mask.tobytes("png")
+                if image_kind != "bitonal":
+                    if pix.colorspace.n == 3 and pix.width * pix.height <= _PP_MAX_CODEC_PIXELS:
+                        jpeg = io.BytesIO()
+                        with Image.frombytes("RGB", (pix.width, pix.height), pix.samples) as color:
+                            color.save(jpeg, format="JPEG", quality=int(quality), subsampling=0)
+                        color_stream = jpeg.getvalue()
+                    else:
+                        color_stream = pix.tobytes("jpeg", jpg_quality=int(quality))
+                    consider(_pp_image_candidate({"stream": color_stream, "mask": alpha},
+                                                 lossless=False))
+                if pix.width * pix.height <= _PP_MAX_CODEC_PIXELS:
+                    consider(_pp_image_candidate({"stream": pix.tobytes("png"), "mask": alpha}))
         else:
             # Keeping masks separate preserves exact alpha samples without a
             # premultiply/unpremultiply round trip when no resizing is needed.
             alpha = mask.tobytes("png")
-            if extra_codecs:
+            if orig_pixels <= _PP_MAX_CODEC_PIXELS:
                 consider(_pp_image_candidate({"stream": pix.tobytes("png"), "mask": alpha}))
-                if image_kind != "bitonal":
-                    consider(_pp_image_candidate({"stream": pix.tobytes("jpeg", jpg_quality=int(quality)),
-                                                   "mask": alpha}, lossless=False))
+            if raw_jpeg_passthrough:
+                consider(_pp_image_candidate({"stream": document.xref_stream_raw(xref),
+                                               "mask": alpha}))
+            if image_kind != "bitonal":
+                consider(_pp_image_candidate({"stream": pix.tobytes("jpeg", jpg_quality=int(quality)),
+                                               "mask": alpha}, lossless=False))
     elif image_kind == "bitonal":
-        if not extra_codecs:
+        if orig_pixels > _PP_MAX_CODEC_PIXELS:
             return False
         consider(_pp_image_candidate({"stream": _pp_bitonal_png(pix)}))
         if features.check("libtiff"):
@@ -305,13 +503,20 @@ def _pp_rewrite_image(document, info, dpi, quality):
             # A fresh pixmap avoids stale samples views in older PyMuPDF.
             pix = pymupdf.Pixmap(pix, 0)
             pix.shrink(factor)
+        if not factor and dropped_opaque_mask and raw_jpeg_passthrough:
+            consider(_pp_image_candidate({"stream": document.xref_stream_raw(xref)}))
         consider(_pp_image_candidate({"stream": pix.tobytes("jpeg", jpg_quality=int(quality))},
                                        lossless=False))
-        if extra_codecs:
+        if pix.width * pix.height <= _PP_MAX_CODEC_PIXELS:
             consider(_pp_image_candidate({"pixmap": pix}))
+    del pix, mask
     if best is None:
+        if cache is not None and cache_key is not None:
+            cache[cache_key] = None
         return False
     _pp_apply_image_candidate(document, xref, best)
+    if cache is not None and cache_key is not None:
+        cache[cache_key] = xref
     return True
 
 
@@ -322,8 +527,10 @@ def _pp_downsample_images(document, dpi, quality):
     can trap the WebAssembly runtime while traversing shared images, including
     JPEGs. Unsupported images remain unchanged; text and vectors stay intact.
     """
+    cache = {}
     for info in _pp_plan_images(document, dpi)["images"]:
-        _pp_rewrite_image(document, info, dpi, quality)
+        _pp_rewrite_image(document, info, dpi, quality, cache=cache)
+        pymupdf.TOOLS.store_shrink(100)
 
 
 def _pp_copy_page_links(source_page, target_page):
@@ -535,6 +742,21 @@ def pp_copy_original_page(job_id, page_index, final_copy):
     )
     return True
 
+
+def pp_preserve_in_place(job_id):
+    """Reuse the opened source document as output when no page is flattened.
+
+    Avoids insert_pdf stripping document-level structures such as /MarkInfo
+    and /StructTreeRoot (accessibility tags) and avoids duplicating every
+    page in WASM memory.
+    """
+    job = _PP_JOBS[job_id]
+    output = job.get("output")
+    if output is not None and output is not job["source"] and not output.is_closed:
+        output.close()
+    job["output"] = job["source"]
+    return True
+
 def _pp_restore_text_layer(source_page, target_page):
     restored = 0
     writer = pymupdf.TextWriter(target_page.rect)
@@ -676,8 +898,10 @@ def _pp_vectors_survive(page, painting, dpi, reference_dpi):
     if not paths:
         return False
     paths.sort(key=lambda rect: rect.get_area())
+    thinnest = min(range(len(paths)),
+                   key=lambda index: min(paths[index].width, paths[index].height))
     # Include edges as well as centres: a large hollow shape has no ink in its middle.
-    for index in sorted({0, len(paths) // 2, len(paths) - 1}):
+    for index in sorted({0, len(paths) // 2, len(paths) - 1, thinnest}):
         rect = paths[index]
         for point in (rect.tl, (rect.tl + rect.br) / 2):
             radius = 96 * 72 / reference_dpi
@@ -690,10 +914,16 @@ def _pp_vectors_survive(page, painting, dpi, reference_dpi):
             with Image.frombytes("RGB", (pix.width, pix.height), pix.samples) as original:
                 size = tuple(max(1, round(n * dpi / reference_dpi)) for n in original.size)
                 reduced = original.resize(size, Image.Resampling.LANCZOS)
-                restored = reduced.resize(original.size, Image.Resampling.BILINEAR)
-                difference = ImageChops.difference(original, restored)
-                # Reject even a short run of strongly degraded coloured pixels.
-                if any(sum(band.histogram()[48:]) >= 8 for band in difference.split()):
+                low = reduced.filter(ImageFilter.MinFilter(3)).resize(
+                    original.size, Image.Resampling.NEAREST)
+                high = reduced.filter(ImageFilter.MaxFilter(3)).resize(
+                    original.size, Image.Resampling.NEAREST)
+                loss = ImageChops.lighter(
+                    ImageChops.subtract(low, original),
+                    ImageChops.subtract(original, high),
+                )
+                # Reject strokes or details whose contrast washes out beyond a 1-pixel shift.
+                if any(sum(band.histogram()[64:]) >= 24 for band in loss.split()):
                     return False
     return True
 
@@ -951,7 +1181,16 @@ def pp_copy_rebuilt_links(job_id):
         skipped += page_skipped
     warning = None
     if skipped:
-        warning = f"Preserved {copied} links on rebuilt pages; {skipped} unsupported links were skipped."
+        skipped_label = "link" if skipped == 1 else "links"
+        if copied:
+            copied_label = "link" if copied == 1 else "links"
+            verb = "was" if skipped == 1 else "were"
+            warning = (
+                f"Kept {copied} {copied_label} on rebuilt pages; "
+                f"{skipped} unsupported {skipped_label} {verb} skipped."
+            )
+        else:
+            warning = f"Skipped {skipped} unsupported {skipped_label} on rebuilt pages."
     return json.dumps({"copied": copied, "skipped": skipped, "warning": warning})
 
 def _pp_note_finalize_warning(job, message):
@@ -962,6 +1201,7 @@ def _pp_abandon_image_pass(job):
     """Void whatever image work is still pending, so no later stage resumes it."""
     dpi = job.get("image_dpi") or 0
     job["image_plan"] = []
+    job["image_cache"] = {}
     job["image_dpi"] = 0
     return dpi
 
@@ -993,27 +1233,37 @@ def _pp_handle_finalize_error(job, error):
             f"Automatic print recovery also failed: {recovery_error}"
         )
         return
+    if output is job.get("source"):
+        job["source"] = None
     output.close()
     job["output"] = recovered
     job["recovered_pages"] = [page - 1 for page in pages]
     if pages:
-        page_label = "page" if len(pages) == 1 else "pages"
-        _pp_note_finalize_warning(
-            job,
-            f"Recovered an invalid PDF pattern by printing {page_label} "
-            f"{', '.join(str(page) for page in pages)}; selectable text was "
-            "restored where possible."
-        )
+        if len(pages) == 1:
+            _pp_note_finalize_warning(
+                job,
+                f"Page {pages[0]} had a damaged graphic and was flattened to recover it; "
+                "selectable text was restored where possible."
+            )
+        else:
+            page_list = ", ".join(str(page) for page in pages[:-1]) + f" and {pages[-1]}"
+            _pp_note_finalize_warning(
+                job,
+                f"Pages {page_list} had damaged graphics and were flattened to recover them; "
+                "selectable text was restored where possible."
+            )
     else:
         _pp_note_finalize_warning(
             job,
-            "Recovered an invalid shared PDF pattern by rebuilding and "
-            "optimising its pages independently."
+            "A damaged shared graphic was recovered by rebuilding and "
+            "optimising pages independently."
         )
     if skipped_links:
+        link_label = "link" if skipped_links == 1 else "links"
+        verb = "was" if skipped_links == 1 else "were"
         _pp_note_finalize_warning(
             job,
-            f"{skipped_links} unsupported links on the recovered PDF were skipped."
+            f"{skipped_links} unsupported {link_label} on the recovered PDF {verb} skipped."
         )
 
 
@@ -1029,6 +1279,7 @@ def pp_begin_finalize(job_id, image_dpi):
     job["finalize_warnings"] = []
     job["recovered_pages"] = []
     job["image_plan"] = []
+    job["image_cache"] = {}
     job["image_dpi"] = int(image_dpi or 0)
     if output is not source:
         try:
@@ -1072,10 +1323,13 @@ def pp_optimize_image(job_id, index):
             plan[index],
             job["image_dpi"],
             int(job["settings"]["jpegQuality"]),
+            cache=job.get("image_cache"),
         )
     except Exception as error:
         _pp_handle_finalize_error(job, error)
         return json.dumps({"stopped": True, "changed": False})
+    finally:
+        pymupdf.TOOLS.store_shrink(100)
     return json.dumps({"stopped": False, "changed": bool(changed)})
 
 
@@ -1095,18 +1349,31 @@ def _pp_oversized_pages(document):
     return oversized
 
 
-def _pp_fit_acrobat_pages(job):
+def _pp_fit_acrobat_pages(job, scratch_path=None):
     """Fit oversized visible pages without rasterizing their text or graphics."""
-    source = job["output"]
-    oversized = _pp_oversized_pages(source)
+    oversized = _pp_oversized_pages(job["output"])
     if not oversized:
         return []
-    # Reopen to flush cached link coordinates after earlier page rebuilding.
-    source = pymupdf.open(stream=source.tobytes(), filetype="pdf")
+    for index in oversized:
+        page = job["output"][index]
+        if page.first_annot or page.first_widget:
+            raise ValueError("Cannot resize a page with interactive annotations safely.")
+    source = None
     rebuilt = pymupdf.open()
-    rotations = [page.rotation for page in source]
-    scales = []
     try:
+        # Reopen to flush cached link coordinates after earlier page rebuilding.
+        if scratch_path:
+            job["output"].save(scratch_path, garbage=4, deflate=True)
+            if job["output"] is job.get("source"):
+                job["source"] = None
+            job["output"].close()
+            job["output"] = None
+            pymupdf.TOOLS.store_shrink(100)
+            source = pymupdf.open(scratch_path)
+        else:
+            source = pymupdf.open(stream=job["output"].tobytes(), filetype="pdf")
+        rotations = [page.rotation for page in source]
+        scales = []
         for index, page in enumerate(source):
             page.set_rotation(0)
             if index not in oversized:
@@ -1114,8 +1381,6 @@ def _pp_fit_acrobat_pages(job):
                                    links=False, final=0)
                 scales.append(1)
                 continue
-            if page.first_annot or page.first_widget:
-                raise ValueError("Cannot resize a page with interactive annotations safely.")
             scale = min(1, _PP_MAX_PAGE_POINTS / max(page.rect.width, page.rect.height))
             scales.append(scale)
             target = rebuilt.new_page(width=page.rect.width * scale,
@@ -1142,23 +1407,39 @@ def _pp_fit_acrobat_pages(job):
         if _pp_oversized_pages(rebuilt):
             raise RuntimeError("Page resizing did not satisfy the Acrobat size limit.")
     except Exception:
-        rebuilt.close()
-        source.close()
+        if not rebuilt.is_closed:
+            rebuilt.close()
         raise
-    job["output"].close()
+    finally:
+        if source is not None and not source.is_closed:
+            source.close()
+        if scratch_path:
+            try:
+                os.unlink(scratch_path)
+            except OSError:
+                pass
+    if job["output"] is not None:
+        if job["output"] is job.get("source"):
+            job["source"] = None
+        if not job["output"].is_closed:
+            job["output"].close()
     job["output"] = rebuilt
-    source.close()
+    page_label = "page" if len(oversized) == 1 else "pages"
     _pp_note_finalize_warning(
-        job, f"Resized {len(oversized)} oversized page(s) to fit within 200 × 200 inches "
-        "for Acrobat compatibility; aspect ratios were preserved.")
+        job,
+        f"Scaled {len(oversized)} oversized {page_label} proportionally to fit Adobe Acrobat's 200-inch limit.",
+    )
     return oversized
 
 
 def pp_save_output(job_id, output_path):
     """Write and verify the PDF, reporting every warning finalisation collected."""
     job = _PP_JOBS[job_id]
-    resized = _pp_fit_acrobat_pages(job)
+    pymupdf.TOOLS.store_shrink(100)
+    resized = _pp_fit_acrobat_pages(job, f"{output_path}.acrobat-src.pdf")
+    pymupdf.TOOLS.store_shrink(100)
     job["output"].save(output_path, **_PP_IMAGE_SAVE_OPTIONS)
+    pymupdf.TOOLS.store_shrink(100)
     with pymupdf.open(output_path) as verification:
         if len(verification) != job["pages"]:
             raise RuntimeError("The output page count did not match the source PDF.")
@@ -1178,10 +1459,11 @@ def pp_close(job_id):
     if not job:
         return
     for layer in job.get("ocr", {}).get("layers", []):
-        layer["pdf"].close()
+        if not layer["pdf"].is_closed:
+            layer["pdf"].close()
     output = job.get("output")
     source = job.get("source")
-    if output is not None:
+    if output is not None and not output.is_closed:
         output.close()
-    if source is not None and source is not output:
+    if source is not None and source is not output and not source.is_closed:
         source.close()

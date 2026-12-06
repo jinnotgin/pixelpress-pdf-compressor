@@ -134,10 +134,14 @@ never include filenames, extracted text, page images, or PDF bytes.
   together to avoid fringes. Black/white content keeps its original resolution
   and compares packed Flate with CCITT Group 4 (when libtiff is available).
   Low-DPI images can be recompressed at their existing dimensions; the detail
-  threshold controls resizing only.
+  threshold controls resizing only. Oversized-coordinate pages adjust embedded
+  image targets by reading scale, opaque soft masks are dropped losslessly, and
+  smooth faint translucent layers can downsample further when strip sampling
+  confirms negligible visible change.
   Additional codec candidates are limited to 24 megapixels to bound transient
-  memory. Larger opaque images retain JPEG recompression; some larger masked
-  images are preserved. Special masks, unsupported encodings and special colour
+  memory. Larger opaque and masked images retain JPEG recompression (and larger
+  masked layers shrink separately before re-encoding); lossless PNG candidates
+  still require staying within 24 megapixels. Special masks, unsupported encodings and special colour
   spaces are preserved. Candidates must reduce saved image storage, accounting
   conservatively for shared masks. This is not full parity with MuPDF's rewriter.
 - Run PDF-engine regression tests with `python3 -m unittest discover -s tests -v`
@@ -147,7 +151,9 @@ never include filenames, extracted text, page images, or PDF bytes.
   to check image/finalisation tests in WebAssembly. `PYODIDE_MODULE` can point to
   an external `pyodide.mjs` installation, and `PYODIDE_PACKAGE_CACHE` selects its
   downloaded wheel cache. The runner verifies the version against app config.
-- Signed PDFs are kept byte-for-byte unchanged. When compression does not beat
+- Signed PDFs are kept byte-for-byte unchanged. Documents where every page stays
+  native are optimised in place to keep document-level structure such as
+  accessibility tags, bookmarks, and page labels. When compression does not beat
   the source size, PixelPress returns the original instead.
 - Requires a modern browser with module Web Workers and `SharedArrayBuffer`-free
   Pyodide (no COOP/COEP headers needed).

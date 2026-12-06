@@ -26,7 +26,7 @@ export const DEFAULT_SETTINGS: Settings = {
 export const PRESET_COPY: Record<Preset, string> = {
   auto: 'Chooses the best approach page by page, and keeps the original if it is smaller.',
   figma: 'Flattens every page for compact Figma screens, diagrams, and vector-heavy exports.',
-  custom: 'Pick the strategy, resolution, and JPEG quality limits yourself.',
+  custom: 'Choose the strategy, resolution, and JPEG quality yourself.',
 };
 
 export const IMAGE_DETAIL_COPY: Record<ImageDetail, string> = {

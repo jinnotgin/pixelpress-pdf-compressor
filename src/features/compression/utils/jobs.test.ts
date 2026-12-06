@@ -37,12 +37,16 @@ describe('compareSizes', () => {
 describe('intakeFiles', () => {
   it('rejects non-pdf and oversized files with a reason', () => {
     const result = intakeFiles(
-      [file('a.pdf', 10), file('b.txt', 10, 'text/plain'), file('c.pdf', 300 * 1024 * 1024)],
+      [
+        file('a.pdf', 1024 * 1024 * 1024),
+        file('b.txt', 10, 'text/plain'),
+        file('c.pdf', 1024 * 1024 * 1024 + 1),
+      ],
       DEFAULT_SETTINGS,
     );
     expect(result.accepted).toHaveLength(1);
     expect(result.accepted[0].name).toBe('a.pdf');
-    expect(result.rejected).toEqual(['b.txt is not a PDF', 'c.pdf is larger than 250 MB']);
+    expect(result.rejected).toEqual(['b.txt is not a PDF', 'c.pdf is larger than 1 GB']);
   });
 
   it('accepts by .pdf extension even without a mime type', () => {

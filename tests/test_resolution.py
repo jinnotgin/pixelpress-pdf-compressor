@@ -117,6 +117,23 @@ class ResolutionTests(unittest.TestCase):
         self.page.insert_image((200, 0, 300, 100), stream=data.getvalue())
         self.assertEqual(pp._pp_adaptive_dpi(self.page, 96), 72)
 
+    def test_solid_vector_cards_survive_while_hairline_vetoes(self):
+        cards = self.source.new_page(width=2400, height=1350)
+        cards.draw_rect(cards.rect, color=None, fill=(0.95, 0.96, 0.98))
+        cards.draw_rect((100, 100, 1100, 1200), color=(0.1, 0.2, 0.4), fill=(1, 1, 1), width=4)
+        cards.draw_rect((1200, 100, 2300, 1200), color=None, fill=(0.05, 0.05, 0.05))
+        cards.insert_text((150, 300), "Large heading text on a clean presentation slide", fontsize=48)
+        self.assertEqual(pp._pp_adaptive_dpi(cards, 96), 24)
+        plan = json.loads(pp.pp_plan_flatten_page("resolution", 1))
+        self.assertEqual((plan["dpi"], plan["tiles"]), (24.0, 1))
+
+        hairline = self.source.new_page(width=600, height=800)
+        hairline.insert_text((30, 60), "Enough body text to allow scaling down when graphics survive.", fontsize=24)
+        hairline.draw_rect((50, 50, 60, 60), color=None, fill=(0, 0, 0))
+        hairline.draw_line((50, 200), (550, 200), color=(0, 0, 0), width=0.5)
+        hairline.draw_rect((100, 300, 500, 700), color=None, fill=(0.9, 0.9, 0.9))
+        self.assertEqual(pp._pp_adaptive_dpi(hairline, 96), 96)
+
     def test_blank_oversized_and_failed_probe_keep_baseline(self):
         self.assertEqual(pp._pp_adaptive_dpi(self.page, 96), 96)
         oversized = self.source.new_page(width=14_000, height=14_000)
