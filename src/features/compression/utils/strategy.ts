@@ -57,6 +57,14 @@ export function explainPageStrategy(strategy: Strategy, page: PageAnalysis): Pag
     checks.imageCoverageBelow55Percent &&
     ((checks.contentAtLeast220KB && checks.fewerThan120Words) || checks.contentAtLeast700KB);
 
+  if (vectorHeavyPage && (page.imageBytes ?? 0) > page.contentBytes) {
+    return {
+      strategy: 'optimize',
+      reason: 'Embedded images and masks occupy more space than page drawing commands.',
+      checks,
+    };
+  }
+
   if (vectorHeavyPage) {
     return {
       strategy: 'flatten',

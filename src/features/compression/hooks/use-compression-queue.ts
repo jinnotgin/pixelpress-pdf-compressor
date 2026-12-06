@@ -316,7 +316,7 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
     updateJob(next.id, {
       status: 'processing',
       progress: 1,
-      message: 'Sending file to the local worker',
+      message: 'Opening file',
     });
     postToWorker(workerRef.current, {
       type: 'process',

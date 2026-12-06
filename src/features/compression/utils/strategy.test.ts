@@ -34,6 +34,12 @@ describe('choosePageStrategy', () => {
     expect(explainPageStrategy('auto', page).reason).toContain('exceeded 220 KB');
   });
 
+  it('keeps native content when several small images dominate storage', () => {
+    const page = { ...DOCUMENT_PAGE, contentBytes: 850_000, imageBytes: 3_000_000 };
+    expect(choosePageStrategy('auto', page)).toBe('optimize');
+    expect(choosePageStrategy('flatten', page)).toBe('flatten');
+  });
+
   it('never auto-flattens protected PDF content', () => {
     expect(
       choosePageStrategy('auto', {

@@ -123,7 +123,7 @@ async function boot(): Promise<void> {
     const opfs = Boolean(
       self.isSecureContext && navigator.storage && navigator.storage.getDirectory,
     );
-    send('runtime', { status: 'ready', message: opfs ? 'Ready' : 'Ready (M)', opfs });
+    send('runtime', { status: 'ready', message: opfs ? 'Ready' : 'Ready (memory only)', opfs });
   } catch (error) {
     send('runtime', { status: 'error', message: safeMessage(error) });
   }
@@ -176,6 +176,7 @@ async function stageInput(jobId: string, file: File): Promise<File> {
   const { directory, filename } = await directoryForPath(path, true);
   const fileHandle = await directory.getFileHandle(filename, { create: true });
   const access = await fileHandle.createSyncAccessHandle();
+  let completed = false;
   try {
     await access.truncate(0);
     let offset = 0;
@@ -193,8 +194,16 @@ async function stageInput(jobId: string, file: File): Promise<File> {
       });
     }
     await access.flush();
+    completed = true;
   } finally {
     await access.close();
+    if (!completed) {
+      try {
+        await directory.removeEntry(filename);
+      } catch {
+        /* ignore */
+      }
+    }
   }
   return fileHandle.getFile();
 }
@@ -285,18 +294,19 @@ async function deliverPdfResult({
       });
       return;
     } catch (error) {
+      console.warn('Could not save result to browser storage:', error);
       send('warning', {
         id: jobId,
-        message: `Could not retain the result in OPFS: ${safeMessage(error)}`,
+        message: "Couldn't save this file to browser storage. Download it before closing this tab.",
       });
     }
   }
 
   const bytes: Uint8Array = pyodide.FS.readFile(sourcePath);
-  const transferable = bytes.buffer.slice(
-    bytes.byteOffset,
-    bytes.byteOffset + bytes.byteLength,
-  ) as ArrayBuffer;
+  const transferable =
+    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? (bytes.buffer as ArrayBuffer)
+      : (bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
   self.postMessage(
     {
       type: 'done',
@@ -454,7 +464,7 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
     };
     const deliverOriginal = async (message: string): Promise<void> => {
       if (opened.oversizedPages?.length) {
-        message += ' This original contains oversized pages; Acrobat page-size compatibility has not been repaired.';
+        message += " Some pages exceed Acrobat's 200-inch limit and were left unchanged.";
       }
       send('warning', { id, message });
       const metadata = {
@@ -479,16 +489,20 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
     };
     const preserveOriginal =
       opened.forceOriginal ||
-      (settings.strategy !== 'flatten' &&
-        (opened.preserveStructure || (settings.strategy === 'optimize' && opened.tagged)));
+      (settings.strategy !== 'flatten' && opened.preserveStructure);
     if (preserveOriginal) {
       const protectedFeatures = [
         opened.forceOriginal && 'a protected signature',
         opened.hasForms && 'interactive forms',
         opened.hasAnnotations && 'annotations',
-        settings.strategy === 'optimize' && opened.tagged && 'tagged accessibility structure',
       ].filter((feature): feature is string => Boolean(feature));
-      const documentReason = `Kept the original because it contains ${protectedFeatures.join(', ')}.`;
+      const formatList = (items: string[]): string =>
+        items.length <= 1
+          ? (items[0] ?? '')
+          : items.length === 2
+            ? `${items[0]} and ${items[1]}`
+            : `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
+      const documentReason = `Kept the original because it contains ${formatList(protectedFeatures)}.`;
       send('strategy-debug', {
         id,
         report: {
@@ -500,7 +514,10 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
           pages: [],
         },
       });
-      await deliverOriginal(`${documentReason} Choose Flatten explicitly to remove interactivity.`);
+      const userMessage = opened.forceOriginal
+        ? documentReason
+        : `${documentReason} Choose Flatten explicitly to remove interactivity.`;
+      await deliverOriginal(userMessage);
       return;
     }
 
@@ -519,27 +536,40 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
       analyses.push(analysis);
     }
 
-    const pageDecisions = analyses.map((analysis) =>
-      explainPageStrategy(settings.strategy, analysis),
-    );
+    const pageDecisions = analyses.map((analysis, page) => {
+      const decision = explainPageStrategy(settings.strategy, analysis);
+      if (settings.strategy !== 'auto' || decision.strategy !== 'flatten') return decision;
+      const plan = JSON.parse(callPython('pp_plan_flatten_page', id, page));
+      if (plan.tiles === 1) return decision;
+      return {
+        ...decision,
+        strategy: 'optimize' as const,
+        reason: `Preserved native detail because flattening at ${Math.round(plan.dpi)} DPI would require ${plan.tiles} regions (${plan.width} × ${plan.height} pixels).`,
+      };
+    });
     const pageStrategies = pageDecisions.map((decision) => decision.strategy);
     const needsOcr = analyses.map(
       (analysis) => settings.recognizeText && !fallbacks.includes('skip-ocr') && !analysis.usable,
     );
-    const preserveTaggedAuto =
-      settings.strategy === 'auto' &&
-      opened.tagged &&
-      !pageStrategies.some((strategy) => strategy === 'flatten');
-    const documentReason = preserveTaggedAuto
-      ? 'Auto found tagged accessibility structure and no page strongly qualified for flattening.'
-      : settings.strategy === 'auto'
-        ? 'Auto evaluated every page against the vector-heavy thresholds.'
-        : `Every page follows the explicitly selected ${settings.strategy} strategy; OCR adds a separate text layer when needed.`;
+    const nativePages = pageStrategies
+      .map((strategy, page) => ({ strategy, page }))
+      .filter(({ strategy }) => strategy === 'optimize')
+      .map(({ page }) => page);
+    const allNative = nativePages.length === pages;
+    const lastOriginalPage = nativePages.at(-1) ?? -1;
+    const documentReason =
+      settings.strategy === 'auto'
+        ? allNative && opened.tagged
+          ? 'Auto preserved every page in place to keep tagged accessibility structure while optimising embedded images.'
+          : 'Auto evaluated every page against the vector-heavy thresholds.'
+        : allNative && opened.tagged
+          ? 'Preserved every page in place to keep tagged accessibility structure while optimising embedded images.'
+          : `Every page follows the explicitly selected ${settings.strategy} strategy; OCR adds a separate text layer when needed.`;
     send('strategy-debug', {
       id,
       report: {
         requestedStrategy: settings.strategy,
-        documentAction: preserveTaggedAuto ? 'keep-original' : 'analyze-pages',
+        documentAction: 'analyze-pages',
         documentReason,
         documentFeatures,
         thresholds: AUTO_STRATEGY_THRESHOLDS,
@@ -560,31 +590,25 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
         })),
       },
     });
-    if (preserveTaggedAuto) {
-      await deliverOriginal(ORIGINAL_KEPT_WARNING);
-      return;
-    }
     if (opened.preserveStructure && settings.strategy === 'flatten') {
       send('warning', {
         id,
         message: 'Flattening preserves appearance but makes forms and annotations non-interactive.',
       });
     }
-    const nativePages = pageStrategies
-      .map((strategy, page) => ({ strategy, page }))
-      .filter(({ strategy }) => strategy === 'optimize')
-      .map(({ page }) => page);
-    const lastOriginalPage = nativePages.at(-1) ?? -1;
+    if (allNative) {
+      callPython('pp_preserve_in_place', id);
+    }
 
     // Now that every page's branch is known, the per-page pass and finalisation
     // can be sized against each other. The two strategies sit at opposite ends:
     // flattening spends everything rasterising pages and reaches no image pass,
-    // while preserving copies pages in milliseconds and does its real work on
-    // the embedded images afterwards. A fixed boundary would strand one of them.
+    // while preserving copies pages in milliseconds (or skips copying when all
+    // pages stay native) and does its real work on the embedded images afterwards.
     const pagesEta = pageStrategies.reduce(
       (total, strategy, page) =>
         total +
-        (strategy === 'flatten' ? ETA.flattenPage : ETA.preservePage) +
+        (strategy === 'flatten' ? ETA.flattenPage : allNative ? 0 : ETA.preservePage) +
         (needsOcr[page] ? ETA.ocrPage : 0),
       0,
     );
@@ -602,7 +626,11 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
     for (let page = 0; page < pages; page += 1) {
       const analysis = analyses[page];
       const flattened = pageStrategies[page] === 'flatten';
-      const shareBeforeOcr = flattened ? SHARE_BEFORE_OCR.flatten : SHARE_BEFORE_OCR.preserve;
+      const shareBeforeOcr = flattened
+        ? SHARE_BEFORE_OCR.flatten
+        : allNative
+          ? 0
+          : SHARE_BEFORE_OCR.preserve;
       if (flattened) {
         // A single huge page can be dozens of tiles, so the bar advances per
         // tile rather than per page — otherwise it sits still for minutes.
@@ -620,7 +648,8 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
               pagesEnd,
             ),
             message:
-              flatten.tiles > 1 ? `${label} · region ${tile + 1} of ${flatten.tiles}` : label,
+              `${label} · ${Math.round(flatten.dpi)} DPI` +
+              (flatten.tiles > 1 ? ` · region ${tile + 1} of ${flatten.tiles}` : ''),
           });
         }
         callPython('pp_finish_flatten_page', id, analysis.usable);
@@ -629,12 +658,14 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
           else textSummary.imageOnlyPages += 1;
         }
       } else {
-        send('progress', {
-          id,
-          progress: pageProgress(page, pages, needsOcr[page] ? shareBeforeOcr : 1, pagesEnd),
-          message: `Preserving · page ${page + 1} of ${pages}`,
-        });
-        callPython('pp_copy_original_page', id, page, page === lastOriginalPage);
+        if (!allNative) {
+          send('progress', {
+            id,
+            progress: pageProgress(page, pages, needsOcr[page] ? shareBeforeOcr : 1, pagesEnd),
+            message: `Preserving · page ${page + 1} of ${pages}`,
+          });
+          callPython('pp_copy_original_page', id, page, page === lastOriginalPage);
+        }
         if (!needsOcr[page]) {
           if (analysis.usable) textSummary.nativePages += 1;
           else textSummary.imageOnlyPages += 1;
@@ -649,7 +680,9 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
           pagesEnd,
           settings.ocrLanguage,
         );
+        fatalRiskPhase = 'ocr-render';
         const plan = JSON.parse(callPython('pp_begin_ocr', id, page, OCR_RENDER_DPI));
+        fatalRiskPhase = null;
         await recognizer.setParameters({
           user_defined_dpi: String(plan.dpi),
         });
@@ -673,7 +706,8 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
               shareBeforeOcr + ((1 - shareBeforeOcr) * tile) / plan.tiles,
               pagesEnd,
             ),
-            message: `Reading text · page ${page + 1} of ${pages} · region ${tile + 1} of ${plan.tiles}`,
+            message: `Reading text · page ${page + 1} of ${pages} · ${plan.dpi} DPI` +
+              (plan.tiles > 1 ? ` · region ${tile + 1} of ${plan.tiles}` : ''),
           });
           try {
             fatalRiskPhase = 'ocr-render';
@@ -779,6 +813,7 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
       }
     }
     await terminateOCR();
+    callPython('pp_close', id);
 
     const usedOriginal =
       finalized.size >= file.size && textSummary.ocrPages === 0 &&

@@ -116,8 +116,14 @@ never include filenames, extracted text, page images, or PDF bytes.
   to in-memory transfer and the UI shows `Ready (M)`.
 - OCR supports English, Simplified Chinese, Traditional Chinese, Malay, and Tamil. It runs solely on pages without usable selectable text.
 - OCR adds an invisible searchable-text layer while preserving the page image.
-  It runs at 200 DPI and may tile large pages; complex layouts can affect reading
-  order and accuracy.
+  Recognition starts from 200 DPI and adjusts for page detail independently of the
+  output resolution. Large pages may require overlapping OCR regions.
+- Auto and Figma estimate raster resolution per page using visible text size,
+  fine detail, and the displayed pixel density of embedded images. On mixed pages,
+  sampled drawing details can veto a lower resolution. Custom
+  flattening uses the selected DPI. Auto preserves native pages when flattening
+  would require multiple regions. Explicit flattening splits only when the
+  raster exceeds the pixel budget or maximum edge length.
 - Embedded images are processed once per shared image. Complete candidates are
   constructed and saved by PyMuPDF/Pillow, imported, and copied using the same
   documented `xref_copy` operation used by `Page.replace_image`. No `/Image`
@@ -128,10 +134,14 @@ never include filenames, extracted text, page images, or PDF bytes.
   together to avoid fringes. Black/white content keeps its original resolution
   and compares packed Flate with CCITT Group 4 (when libtiff is available).
   Low-DPI images can be recompressed at their existing dimensions; the detail
-  threshold controls resizing only.
+  threshold controls resizing only. Oversized-coordinate pages adjust embedded
+  image targets by reading scale, opaque soft masks are dropped losslessly, and
+  smooth faint translucent layers can downsample further when strip sampling
+  confirms negligible visible change.
   Additional codec candidates are limited to 24 megapixels to bound transient
-  memory. Larger opaque images retain JPEG recompression; some larger masked
-  images are preserved. Special masks, unsupported encodings and special colour
+  memory. Larger opaque and masked images retain JPEG recompression (and larger
+  masked layers shrink separately before re-encoding); lossless PNG candidates
+  still require staying within 24 megapixels. Special masks, unsupported encodings and special colour
   spaces are preserved. Candidates must reduce saved image storage, accounting
   conservatively for shared masks. This is not full parity with MuPDF's rewriter.
 - Run PDF-engine regression tests with `python3 -m unittest discover -s tests -v`
@@ -141,7 +151,9 @@ never include filenames, extracted text, page images, or PDF bytes.
   to check image/finalisation tests in WebAssembly. `PYODIDE_MODULE` can point to
   an external `pyodide.mjs` installation, and `PYODIDE_PACKAGE_CACHE` selects its
   downloaded wheel cache. The runner verifies the version against app config.
-- Signed PDFs are kept byte-for-byte unchanged. When compression does not beat
+- Signed PDFs are kept byte-for-byte unchanged. Documents where every page stays
+  native are optimised in place to keep document-level structure such as
+  accessibility tags, bookmarks, and page labels. When compression does not beat
   the source size, PixelPress returns the original instead.
 - Requires a modern browser with module Web Workers and `SharedArrayBuffer`-free
   Pyodide (no COOP/COEP headers needed).

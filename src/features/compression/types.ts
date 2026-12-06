@@ -59,6 +59,7 @@ export interface PageAnalysis {
   hidden: boolean;
   imageCoverage: number;
   contentBytes: number;
+  imageBytes?: number;
   protected: boolean;
 }
 

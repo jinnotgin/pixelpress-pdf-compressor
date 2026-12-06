@@ -395,6 +395,204 @@ class ImageRewriteTests(unittest.TestCase):
             pp._pp_downsample_images(doc, 72, 80)
             rewrite.assert_not_called()
 
+    def test_opaque_soft_mask_is_dropped_losslessly(self):
+        width, height = 256, 256
+        rng = random.Random(31)
+        photo = pymupdf.Pixmap(pymupdf.csRGB, width, height,
+                               rng.randbytes(width * height * 3), False)
+        with Image.new("RGB", (width, height), (240, 230, 220)) as artwork:
+            ImageDraw.Draw(artwork).rectangle((20, 20, 180, 220), fill=(0, 120, 220))
+            flat = pymupdf.Pixmap(pymupdf.csRGB, width, height, artwork.tobytes(), False)
+        opaque = pymupdf.Pixmap(pymupdf.csGRAY, width, height, bytes([255]) * (width * height), False)
+        for use_jpeg in (False, True):
+            with self.subTest(use_jpeg=use_jpeg), pymupdf.open() as doc:
+                page = doc.new_page(width=width, height=height)
+                stream = photo.tobytes("jpeg", jpg_quality=75) if use_jpeg else flat.tobytes("png")
+                xref = page.insert_image(page.rect, stream=stream, mask=opaque.tobytes("png"))
+                if use_jpeg:
+                    doc.xref_set_key(xref, "ColorSpace", "/DeviceRGB")
+                before = page.get_pixmap().samples
+                pp._pp_downsample_images(doc, 120, 90)
+                with pymupdf.open(stream=doc.tobytes(**pp._PP_IMAGE_SAVE_OPTIONS), filetype="pdf") as saved:
+                    image = saved[0].get_images(full=True)[0]
+                    self.assertEqual(image[1], 0)
+                    self.assertEqual(saved[0].get_pixmap().samples, before)
+
+    def test_large_masked_image_above_codec_limit_still_optimizes(self):
+        width, height = 128, 128
+        with Image.new("RGB", (width, height)) as image:
+            image.putdata([
+                ((x * 2) % 256, (y * 2) % 256, ((x + y) * 2) % 256)
+                for y in range(height) for x in range(width)
+            ])
+            color = pymupdf.Pixmap(pymupdf.csRGB, width, height, image.tobytes(), False)
+        alpha = bytes(round(x * 255 / (width - 1)) for x in range(width)) * height
+        mask = pymupdf.Pixmap(pymupdf.csGRAY, width, height, alpha, False)
+        for placement, target_dpi, expected_size in ((128, 120, (128, 128)), (60, 72, (64, 64))):
+            with self.subTest(placement=placement), pymupdf.open() as doc:
+                page = doc.new_page(width=128, height=128)
+                page.draw_rect(page.rect, fill=(0.2, 0.4, 0.7))
+                page.insert_image(pymupdf.Rect(0, 0, placement, placement),
+                                  stream=color.tobytes("jpeg", jpg_quality=100),
+                                  mask=mask.tobytes("png"))
+                before = page.get_pixmap().samples
+                with patch.object(pp, "_PP_MAX_CODEC_PIXELS", 100):
+                    pp._pp_downsample_images(doc, target_dpi, 78)
+                with pymupdf.open(stream=doc.tobytes(**pp._PP_IMAGE_SAVE_OPTIONS), filetype="pdf") as saved:
+                    image = saved[0].get_images(full=True)[0]
+                    self.assertEqual(image[8], "DCTDecode")
+                    self.assertEqual(image[2:4], expected_size)
+                    self.assertGreater(image[1], 0)
+                    saved_mask = pymupdf.Pixmap(saved, image[1])
+                    self.assertEqual((saved_mask.width, saved_mask.height), expected_size)
+                    after = saved[0].get_pixmap().samples
+                    self.assertLess(sum(abs(a - b) for a, b in zip(before, after)) / len(before), 3.0)
+
+    def test_smooth_faint_translucent_layer_shrinks_while_sharp_watermark_stays_crisp(self):
+        width, height = 640, 512
+        rng = random.Random(55)
+        # Smooth faint drop shadow: low alpha with 1-level dither exceeding 64 KB.
+        shadow_color = pymupdf.Pixmap(
+            pymupdf.csGRAY, width, height,
+            bytes(8 + rng.randint(0, 4) for _ in range(width * height)), False,
+        )
+        shadow_alpha = bytes(
+            min(24, max(0, round(22 * min(x, width - 1 - x, y, height - 1 - y) / 160) + rng.randint(0, 1)))
+            for y in range(height) for x in range(width)
+        )
+        shadow_mask = pymupdf.Pixmap(pymupdf.csGRAY, width, height, shadow_alpha, False)
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=width, height=height)
+            page.draw_rect(page.rect, fill=(0.95, 0.95, 0.95))
+            xref = page.insert_image(page.rect, stream=shadow_color.tobytes("jpeg", jpg_quality=95),
+                                     mask=shadow_mask.tobytes("png"))
+            before = page.get_pixmap().samples
+            before_size = pp._pp_image_storage(doc, xref)
+            pp._pp_downsample_images(doc, 120, 85)
+            with pymupdf.open(stream=doc.tobytes(**pp._PP_IMAGE_SAVE_OPTIONS), filetype="pdf") as saved:
+                image = saved[0].get_images(full=True)[0]
+                self.assertLessEqual(image[2], width // 2)
+                self.assertLess(pp._pp_image_storage(saved, image[0]), before_size * 0.5)
+                after = saved[0].get_pixmap().samples
+                self.assertLessEqual(max(abs(a - b) for a, b in zip(before, after)), 3)
+
+        # Sharp 15%-opacity watermark bars with >64 KB mask must stay full resolution.
+        with Image.new("L", (width, height), 255) as bars:
+            draw = ImageDraw.Draw(bars)
+            for y in range(40, height - 40, 64):
+                draw.rectangle((40, y, width - 40, y + 8), fill=0)
+            mark_color = pymupdf.Pixmap(pymupdf.csGRAY, width, height, bars.tobytes(), False)
+        mark_alpha = bytes(37 + rng.randint(0, 1) for _ in range(width * height))
+        mark_mask = pymupdf.Pixmap(pymupdf.csGRAY, width, height, mark_alpha, False)
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=width, height=height)
+            page.insert_image(page.rect, stream=mark_color.tobytes("png"),
+                              mask=mark_mask.tobytes("png"))
+            pp._pp_downsample_images(doc, 120, 85)
+            image = doc[0].get_images(full=True)[0]
+            self.assertEqual(image[2:4], (width, height))
+
+    def test_fourfold_scaled_page_downsamples_embedded_photo_identically(self):
+        rng = random.Random(77)
+        photo = pymupdf.Pixmap(pymupdf.csRGB, 600, 600, rng.randbytes(600 * 600 * 3), False)
+        photo_stream = photo.tobytes("jpeg", jpg_quality=95)
+
+        with pymupdf.open() as standard, pymupdf.open() as scaled, pymupdf.open() as slide:
+            p1 = standard.new_page(width=600, height=800)
+            p1.insert_text((30, 60), "Standard document paragraph with plenty of native words.", fontsize=12)
+            x1 = p1.insert_image(pymupdf.Rect(30, 120, 174, 264), stream=photo_stream)
+
+            p2 = scaled.new_page(width=2400, height=3200)
+            p2.insert_text((120, 240), "Standard document paragraph with plenty of native words.", fontsize=48)
+            x2 = p2.insert_image(pymupdf.Rect(120, 480, 696, 1056), stream=photo_stream)
+
+            p3 = slide.new_page(width=960, height=540)
+            p3.insert_text((40, 60), "Normal slide heading and clear readable caption text.", fontsize=24)
+            p3.insert_text((40, 100), "Detailed UI screenshot notes that must stay crisp.", fontsize=18)
+            x3 = p3.insert_image(pymupdf.Rect(40, 140, 340, 440), stream=photo_stream)
+
+            pp._pp_downsample_images(standard, 120, 80)
+            pp._pp_downsample_images(scaled, 120, 80)
+            pp._pp_downsample_images(slide, 120, 80)
+
+            self.assertEqual(pymupdf.Pixmap(standard, x1).width, 300)
+            self.assertEqual(pymupdf.Pixmap(scaled, x2).width, 300)
+            self.assertEqual(pymupdf.Pixmap(slide, x3).width, 600)
+
+    def test_duplicate_image_streams_reuse_optimized_result(self):
+        doc, xref = self.make_masked_jpeg()
+        with doc:
+            first_mask = doc[0].get_images()[0][1]
+            other = doc.get_new_xref()
+            doc.update_object(other, "<<>>")
+            doc.xref_copy(xref, other)
+            other_mask = doc.get_new_xref()
+            doc.update_object(other_mask, "<<>>")
+            doc.xref_copy(first_mask, other_mask)
+            doc.xref_set_key(other, "SMask", f"{other_mask} 0 R")
+            page1 = doc.new_page(width=320, height=320)
+            page1.draw_rect(page1.rect, fill=(0.1, 0.3, 0.8))
+            page1.insert_image(pymupdf.Rect(10, 10, 298, 298), xref=other)
+
+            inverted = doc.get_new_xref()
+            doc.update_object(inverted, "<<>>")
+            doc.xref_copy(xref, inverted)
+            inverted_mask = doc.get_new_xref()
+            doc.update_object(inverted_mask, "<<>>")
+            doc.xref_copy(first_mask, inverted_mask)
+            doc.xref_set_key(inverted_mask, "Decode", "[1 0]")
+            doc.xref_set_key(inverted, "SMask", f"{inverted_mask} 0 R")
+            page2 = doc.new_page(width=320, height=320)
+            page2.draw_rect(page2.rect, fill=(0.1, 0.3, 0.8))
+            page2.insert_image(pymupdf.Rect(10, 10, 298, 298), xref=inverted)
+
+            with patch.object(pp, "_pp_image_candidate",
+                              wraps=pp._pp_image_candidate) as build_candidate:
+                pp._pp_downsample_images(doc, 72, 80)
+                # Two distinct images (normal and inverted mask); duplicate reuses the first.
+                self.assertEqual(build_candidate.call_count, 4)
+
+            for pno in range(3):
+                self.assertEqual(doc[pno].get_images()[0][2:4], (301, 300))
+            masks = [pymupdf.Pixmap(doc, int(doc.xref_get_key(x, "SMask")[1].split()[0]))
+                     for x in (xref, other, inverted)]
+            self.assertLess(masks[0].samples[0], 2)
+            self.assertLess(masks[1].samples[0], 2)
+            self.assertGreater(masks[2].samples[0], 253)
+            self.assertEqual(doc[0].get_pixmap().samples, doc[1].get_pixmap().samples)
+
+    def test_plan_images_avoids_pixel_decoding_get_image_rects(self):
+        rng = random.Random(19)
+        img1 = pymupdf.Pixmap(pymupdf.csRGB, 600, 600, rng.randbytes(600 * 600 * 3), False)
+        img2 = pymupdf.Pixmap(pymupdf.csRGB, 400, 200, rng.randbytes(400 * 200 * 3), False)
+        img3 = pymupdf.Pixmap(pymupdf.csRGB, 200, 200, rng.randbytes(200 * 200 * 3), False)
+        with pymupdf.open() as doc, pymupdf.open() as sub:
+            p0 = doc.new_page(width=400, height=400)
+            x0 = p0.insert_image(pymupdf.Rect(10, 10, 154, 154), stream=img1.tobytes("png"))
+
+            p1 = doc.new_page(width=400, height=400)
+            x1 = p1.insert_image(pymupdf.Rect(0, 0, 200, 100), stream=img2.tobytes("png"))
+            p1.set_rotation(90)
+
+            sp = sub.new_page(width=100, height=100)
+            x2_sub = sp.insert_image(sp.rect, stream=img3.tobytes("png"))
+            self.assertGreater(x2_sub, 0)
+            p2 = doc.new_page(width=400, height=400)
+            p2.show_pdf_page(pymupdf.Rect(0, 0, 100, 100), sub, 0)
+
+            with patch.object(pymupdf.Page, "get_image_rects",
+                              side_effect=AssertionError("should not decode pixels")):
+                plan = pp._pp_plan_images(doc, 120)["images"]
+
+            self.assertEqual(len(plan), 3)
+            by_dims = {tuple(pymupdf.Pixmap(doc, info["xref"]).irect[2:4]): info["dpi"]
+                       for info in plan}
+            self.assertAlmostEqual(by_dims[(600, 600)], 300.0, places=1)
+            self.assertAlmostEqual(by_dims[(400, 200)], 144.0, places=1)
+            self.assertAlmostEqual(by_dims[(200, 200)], 144.0, places=1)
+            self.assertIn(x0, {info["xref"] for info in plan})
+            self.assertIn(x1, {info["xref"] for info in plan})
+
 
 if __name__ == "__main__":
     unittest.main()

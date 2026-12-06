@@ -1,7 +1,7 @@
 import { type ImageDetail, type JobStatus, type OcrLanguage } from './types';
 
 /** Hard upload ceiling per file. */
-export const MAX_FILE_BYTES = 250 * 1024 * 1024;
+export const MAX_FILE_BYTES = 1024 * 1024 * 1024;
 
 /** How long finished results are kept in the Origin Private File System. */
 export const HISTORY_MAX_AGE_DAYS = 30;
@@ -9,7 +9,7 @@ export const HISTORY_MAX_AGE_MS = HISTORY_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 
 /** Plain-language explanation shown when the source file is the safest result. */
 export const ORIGINAL_KEPT_WARNING =
-  'PixelPress could not safely make this file smaller, so it kept the original.';
+  "Kept the original because compressing it wouldn't make it smaller.";
 
 /** Streaming chunk size for OPFS / WORKERFS reads and writes. */
 export const OPFS_CHUNK_SIZE = 4 * 1024 * 1024;
@@ -23,7 +23,7 @@ export const PYODIDE_MODULE_URL = 'https://cdn.jsdelivr.net/npm/pyodide@314.0.6/
 export const TESSERACT_MODULE_URL =
   'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.esm.min.js';
 
-/** Recognition-only resolution. Large pages use overlapping tiles; OCR never
+/** Baseline recognition resolution. Large pages use overlapping tiles; OCR never
  * supplies or resizes the final page image. */
 export const OCR_RENDER_DPI = 200;
 

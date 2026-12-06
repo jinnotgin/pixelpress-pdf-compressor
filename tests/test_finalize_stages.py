@@ -114,7 +114,7 @@ class FinalizeStageTests(unittest.TestCase):
         self.assertEqual(job["image_plan"], [])
         self.assertEqual(job["image_dpi"], 0)
         saved = json.loads(pp.pp_save_output(self.job_id, self.output_path()))
-        self.assertIn("Recovered an invalid", saved["warning"])
+        self.assertIn("had damaged graphics and were flattened to recover them", saved["warning"])
         with pymupdf.open(self.output_path()) as output:
             self.assertEqual(len(output), 2)
 
@@ -167,6 +167,10 @@ class FinalizeStageTests(unittest.TestCase):
                                "uri": "https://example.com"})
         saved = json.loads(pp.pp_save_output(self.job_id, self.output_path()))
         self.assertEqual(saved["resizedPages"], [0, 1])
+        self.assertEqual(
+            saved["warning"],
+            "Scaled 2 oversized pages proportionally to fit Adobe Acrobat's 200-inch limit.",
+        )
         with pymupdf.open(self.output_path()) as result:
             for index, (width, height) in enumerate([(17024, 7440), (21909, 5360)]):
                 page = result[index]
@@ -225,6 +229,98 @@ class FinalizeStageTests(unittest.TestCase):
         with patch.object(pp, "_pp_fit_acrobat_pages", return_value=[]):
             with self.assertRaisesRegex(RuntimeError, "saved PDF exceeds"):
                 pp.pp_save_output(self.job_id, self.output_path())
+
+    def test_in_place_preserve_retains_tag_tree_toc_labels_and_links(self):
+        source_path = self.make_source(2)
+        with pymupdf.open(source_path) as doc:
+            doc.set_toc([[1, "Section One", 1], [1, "Section Two", 2]])
+            doc.set_page_labels([{"startpage": 0, "style": "D", "prefix": "P-"}])
+            doc[0].insert_link({"kind": pymupdf.LINK_GOTO,
+                                "from": pymupdf.Rect(10, 10, 50, 50), "page": 1})
+            elem = doc.get_new_xref()
+            doc.update_object(elem, f"<< /Type /StructElem /S /P /Pg {doc[0].xref} 0 R >>")
+            root = doc.get_new_xref()
+            doc.update_object(root, f"<< /Type /StructTreeRoot /K [ {elem} 0 R ] >>")
+            doc.xref_set_key(elem, "P", f"{root} 0 R")
+            doc.xref_set_key(doc.pdf_catalog(), "StructTreeRoot", f"{root} 0 R")
+            doc.xref_set_key(doc.pdf_catalog(), "MarkInfo", "<< /Marked true >>")
+            tagged_path = str(Path(self.workspace.name) / "tagged.pdf")
+            doc.save(tagged_path)
+
+        opened = json.loads(pp.pp_open(
+            self.job_id, tagged_path, json.dumps({"jpegQuality": 80, "flattenDpi": 150})))
+        self.assertTrue(opened["tagged"])
+        pp.pp_preserve_in_place(self.job_id)
+        self.assertIs(pp._PP_JOBS[self.job_id]["output"], pp._PP_JOBS[self.job_id]["source"])
+
+        plan = json.loads(pp.pp_begin_finalize(self.job_id, 72))
+        self.assertEqual(plan["images"], 2)
+        self.step_through_images(plan["images"])
+        saved = json.loads(pp.pp_save_output(self.job_id, self.output_path()))
+        self.assertIsNone(saved["warning"])
+        pp.pp_close(self.job_id)
+
+        with pymupdf.open(self.output_path()) as result:
+            self.assertEqual(self.image_sizes(result), [[(150, 150)], [(150, 150)]])
+            self.assertTrue(result.markinfo.get("Marked"))
+            self.assertEqual(result.xref_get_key(result.pdf_catalog(), "StructTreeRoot")[0], "xref")
+            struct_pages = [
+                int(result.xref_get_key(x, "Pg")[1].split()[0])
+                for x in range(1, result.xref_length())
+                if result.xref_get_key(x, "Type")[1] == "/StructElem"
+            ]
+            self.assertEqual(struct_pages, [result[0].xref])
+            self.assertEqual(result.get_toc(), [[1, "Section One", 1], [1, "Section Two", 2]])
+            self.assertEqual(result.get_page_labels()[0]["prefix"], "P-")
+            self.assertEqual(result[0].get_links()[0]["page"], 1)
+
+    def test_in_place_preserve_closes_cleanly_after_acrobat_resize(self):
+        pp.pp_open(self.job_id, self.make_source(1),
+                   json.dumps({"jpegQuality": 80, "flattenDpi": 150}))
+        pp._PP_JOBS[self.job_id]["source"][0].set_mediabox(pymupdf.Rect(0, 0, 20000, 10000))
+        pp.pp_preserve_in_place(self.job_id)
+        saved = json.loads(pp.pp_save_output(self.job_id, self.output_path()))
+        self.assertEqual(saved["resizedPages"], [0])
+        self.assertEqual(
+            saved["warning"],
+            "Scaled 1 oversized page proportionally to fit Adobe Acrobat's 200-inch limit.",
+        )
+        pp.pp_close(self.job_id)
+
+    def test_in_place_preserve_closes_cleanly_after_bad_pattern_recovery(self):
+        pp.pp_open(self.job_id, self.make_source(2),
+                   json.dumps({"jpegQuality": 80, "flattenDpi": 150}))
+        pp.pp_preserve_in_place(self.job_id)
+        plan = json.loads(pp.pp_begin_finalize(self.job_id, 72))
+        with patch.object(pp, "_pp_rewrite_image", side_effect=RuntimeError("Bad PatternType")):
+            self.assertEqual(self.step_through_images(plan["images"]), 1)
+        saved = json.loads(pp.pp_save_output(self.job_id, self.output_path()))
+        self.assertIn("had damaged graphics and were flattened to recover them", saved["warning"])
+        pp.pp_close(self.job_id)
+
+    def test_acrobat_resize_cleans_up_scratch_file(self):
+        job = self.open_job(1)
+        job["output"][0].set_mediabox(pymupdf.Rect(0, 0, 20000, 10000))
+        saved = json.loads(pp.pp_save_output(self.job_id, self.output_path()))
+        self.assertEqual(saved["resizedPages"], [0])
+        self.assertEqual(list(Path(self.workspace.name).glob("*.acrobat-src.pdf")), [])
+        pp.pp_close(self.job_id)
+
+        job = self.open_job(1)
+        job["output"][0].set_mediabox(pymupdf.Rect(0, 0, 20000, 10000))
+        job["output"][0].add_text_annot((100, 100), "note")
+        with self.assertRaisesRegex(ValueError, "interactive annotations"):
+            pp.pp_save_output(self.job_id, self.output_path())
+        self.assertEqual(list(Path(self.workspace.name).glob("*.acrobat-src.pdf")), [])
+        pp.pp_close(self.job_id)
+
+        job = self.open_job(1)
+        job["output"][0].set_mediabox(pymupdf.Rect(0, 0, 20000, 10000))
+        with patch.object(pp, "_pp_oversized_pages", side_effect=[[0], RuntimeError("post-check")]):
+            with self.assertRaisesRegex(RuntimeError, "post-check"):
+                pp.pp_save_output(self.job_id, self.output_path())
+        self.assertEqual(list(Path(self.workspace.name).glob("*.acrobat-src.pdf")), [])
+        pp.pp_close(self.job_id)
 
 
 if __name__ == "__main__":
