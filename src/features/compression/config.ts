@@ -77,10 +77,10 @@ export const OCR_LANGUAGE_LABELS = Object.fromEntries(
  *
  * They exist because the stages differ by orders of magnitude depending on the
  * strategy: flattening a page is expensive and preserving one is nearly free,
- * while `save()` writes to Pyodide's in-memory filesystem and costs almost
- * nothing regardless of document size (the expensive write is the OPFS copy
- * afterwards, which reports real progress of its own). Splitting the bar evenly
- * would leave whole stretches dead for one strategy and cramped for another.
+ * while PyMuPDF's `save(..., garbage=4, deflate=True, use_objstms=True)` and
+ * verification scale noticeably with document size and page count in WebAssembly.
+ * Splitting the bar evenly would leave whole stretches dead for one strategy
+ * and cramped for another.
  *
  * Measured in-browser against mixed, photographic and vector-heavy PDFs. They
  * only need the right order of magnitude: every band they size is either backed
@@ -89,19 +89,36 @@ export const OCR_LANGUAGE_LABELS = Object.fromEntries(
  * at it early. Nothing about the output depends on them.
  */
 export const STAGE_ESTIMATE_MS = {
+  /** Opening and inspecting input metadata. */
+  openBase: 150,
+  openPerMb: 20,
   /** Per-page pass, by branch. Flattening rasterises; preserving copies. */
   preservePage: 30,
   flattenPage: 2500,
   ocrPage: 4000,
-  /** Finalisation. */
+  /** Embedded-image rewriting and scan setup. */
   imagePerImage: 600,
   nativeBase: 40,
-  saveBase: 25,
+  /** Finalisation: optional Acrobat fit, `save(garbage=4, deflate=True)`, verification. */
+  acrobatBase: 300,
+  acrobatPerPage: 35,
+  acrobatPerMb: 40,
+  saveBase: 250,
+  savePerPage: 25,
+  savePerMb: 65,
+  verifyBase: 120,
+  verifyPerPage: 4,
+  verifyPerMb: 8,
 } as const;
 
 /** Share of the finalisation band given to the image scan, which runs before
- * its own cost can be known. It is milliseconds of work, so it stays small. */
-export const FINALIZE_SCAN_SHARE = 0.15;
+ * its own cost can be known, plus hard caps so tiny/all-native jobs do not jump. */
+export const FINALIZE_SCAN_SHARE = 0.04;
+export const FINALIZE_SCAN_MAX_BAND = 3;
+export const FINALIZE_SCAN_NO_IMAGE_MAX_BAND = 1;
+
+/** Fixed per-image overhead baseline (0.5 MP) for pixel-weighted image progress. */
+export const IMAGE_PROGRESS_PIXEL_FLOOR = 500_000;
 
 /** localStorage key for the persisted settings form. */
 export const SETTINGS_STORAGE_KEY = 'pixelpress-browser-settings';

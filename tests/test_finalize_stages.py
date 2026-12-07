@@ -322,6 +322,26 @@ class FinalizeStageTests(unittest.TestCase):
         self.assertEqual(list(Path(self.workspace.name).glob("*.acrobat-src.pdf")), [])
         pp.pp_close(self.job_id)
 
+    def test_begin_finalize_reports_image_pixels_and_split_save_matches_save_output(self):
+        self.open_job(2)
+        plan = json.loads(pp.pp_begin_finalize(self.job_id, 72))
+        self.assertEqual(plan["images"], 2)
+        self.assertEqual(plan["imagePixels"], [600 * 600, 600 * 600])
+        self.step_through_images(plan["images"])
+
+        fit_res = json.loads(pp.pp_fit_acrobat_pages(self.job_id, f"{self.output_path()}.acrobat-src.pdf"))
+        self.assertEqual(fit_res["resizedPages"], [])
+        write_res = json.loads(pp.pp_write_output(self.job_id, self.output_path()))
+        self.assertGreater(write_res["size"], 0)
+        verify_res = json.loads(pp.pp_verify_output(self.job_id, self.output_path()))
+
+        self.assertEqual(verify_res["size"], write_res["size"])
+        self.assertIsNone(verify_res["warning"])
+        self.assertEqual(verify_res["recoveredPages"], [])
+        self.assertEqual(verify_res["resizedPages"], [])
+        with pymupdf.open(self.output_path()) as result:
+            self.assertEqual(len(result), 2)
+
 
 class ParallelFlattenStageTests(unittest.TestCase):
     def test_standalone_flatten_and_insert_matches_sequential_with_links(self):

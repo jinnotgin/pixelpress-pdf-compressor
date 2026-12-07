@@ -905,11 +905,29 @@ input[type='range'] {
   color: var(--danger);
   background: var(--danger-bg);
 }
+.job-status-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 7px;
+}
 .job-detail {
   margin: 8px 0 0;
   color: var(--ink-soft);
   font-size: 0.7rem;
   line-height: 1.45;
+}
+.job-status-row .job-detail {
+  margin: 0;
+  min-width: 0;
+}
+.job-percent {
+  flex: 0 0 auto;
+  color: var(--ink-faint);
+  font-size: 0.7rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 .job-detail.error {
   color: var(--danger);
@@ -941,18 +959,41 @@ input[type='range'] {
   gap: 4px;
 }
 .progress-track {
-  height: 4px;
+  position: relative;
+  height: 5px;
   margin-top: 10px;
   overflow: hidden;
   border-radius: 999px;
   background: var(--surface-muted);
 }
 .progress-fill {
+  position: relative;
   height: 100%;
+  overflow: hidden;
   border-radius: inherit;
   background: var(--accent);
   transition: transform 220ms var(--ease-out);
   transform-origin: left;
+}
+.progress-track.is-working .progress-fill::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    oklch(1 0 0 / 0.28) 50%,
+    transparent 100%
+  );
+  animation: progress-sheen 1.8s ease-in-out infinite;
+}
+@keyframes progress-sheen {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
 }
 .job-actions {
   display: flex;
@@ -1127,5 +1168,9 @@ input[type='range'] {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
+  }
+  .progress-track.is-working .progress-fill::after {
+    animation: none;
+    opacity: 0;
   }
 }

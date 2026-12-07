@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { restoreOpfsHistory } from '../services/opfs-history';
-import { readOpfsFile } from '../services/opfs';
+import { readOpfsFile, requestPersistentStorage } from '../services/opfs';
 import { clearLocalFiles, deleteStoredJob, type StorageUsage } from '../services/storage-usage';
 import { createPixelpressWorker, postToWorker } from '../services/worker-client';
 import {
@@ -115,6 +115,8 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
   const jobsRef = useRef<Job[]>(jobs);
   const objectUrlsRef = useRef<Map<string, string>>(new Map());
   const historyRestoredRef = useRef(false);
+  const persistenceRequestedRef = useRef(false);
+  const mountedRef = useRef(false);
   const restartWorkerRef = useRef<() => void>(() => {});
   // At most one stage is ever being estimated, because the worker blocks on it.
   const rampRef = useRef<ProgressRamp | null>(null);
@@ -132,15 +134,24 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
   // Progress is a backstop against the worker's phases overlapping: the bar only
   // ever moves forward, so a phase that reports a lower percentage than the one
   // before it just holds position instead of visibly rewinding.
-  const advanceJob = useCallback((id: string, progress: number, message: string) => {
-    setJobs((current) =>
-      current.map((job): Job =>
-        job.id === id
-          ? { ...job, status: 'processing', progress: Math.max(job.progress, progress), message }
-          : job,
-      ),
-    );
-  }, []);
+  const advanceJob = useCallback(
+    (id: string, progress: number, message: string, estimated = false) => {
+      setJobs((current) =>
+        current.map((job): Job =>
+          job.id === id
+            ? {
+                ...job,
+                status: 'processing',
+                progress: Math.max(job.progress, progress),
+                progressEstimated: estimated,
+                message,
+              }
+            : job,
+        ),
+      );
+    },
+    [],
+  );
 
   const stopRamp = useCallback(() => {
     rampRef.current?.stop();
@@ -228,7 +239,7 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
         case 'progress': {
           // Real news always wins: whatever was being estimated has finished.
           stopRamp();
-          advanceJob(data.id, data.progress, data.message);
+          advanceJob(data.id, data.progress, data.message, false);
           return;
         }
         case 'progress-estimate': {
@@ -237,7 +248,7 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
             from: data.from,
             to: data.to,
             etaMs: data.etaMs,
-            onProgress: (progress) => advanceJob(data.id, progress, data.message),
+            onProgress: (progress) => advanceJob(data.id, progress, data.message, true),
           });
           return;
         }
@@ -261,6 +272,7 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
           updateJob(data.id, {
             status: 'done',
             progress: 100,
+            progressEstimated: false,
             message: formatTextSummary(data.textSummary, data.pages, data.usedOriginal),
             textSummary: data.textSummary ?? null,
             outputName: data.outputName,
@@ -297,6 +309,7 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
                       ...candidate,
                       status: 'pending',
                       progress: 0,
+                      progressEstimated: false,
                       message: fallbackMessage,
                       workerFallbacks: nextFallbacks,
                     }
@@ -315,7 +328,12 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
             queueMicrotask(() => restartWorkerRef.current());
             return;
           }
-          updateJob(data.id, { status: 'error', message: data.message, progress: 0 });
+          updateJob(data.id, {
+            status: 'error',
+            message: data.message,
+            progress: 0,
+            progressEstimated: false,
+          });
           processingRef.current = false;
           activeRef.current = null;
           worker.terminate();
@@ -340,6 +358,7 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
           status: 'error',
           message: event.message || 'The processing worker stopped unexpectedly.',
           progress: 0,
+          progressEstimated: false,
         });
       }
       processingRef.current = false;
@@ -357,18 +376,29 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
     await refreshStorage();
   }, [refreshStorage]);
 
-  // Boot the worker; restore history exactly once even under StrictMode's
-  // double-invoke (appending restored jobs is not idempotent).
+  // Boot the worker; restore history and request persistence once even under
+  // StrictMode's double-invoke (appending restored jobs is not idempotent, and
+  // the permission prompt should only fire once while remaining non-blocking).
   useEffect(() => {
+    mountedRef.current = true;
     startWorker();
     void refreshStorage();
     if (!historyRestoredRef.current) {
       historyRestoredRef.current = true;
       void restoreHistory();
     }
+    if (!persistenceRequestedRef.current) {
+      persistenceRequestedRef.current = true;
+      void requestPersistentStorage().then((result) => {
+        if (mountedRef.current && result === 'granted') {
+          void refreshStorage();
+        }
+      });
+    }
 
     const urls = objectUrlsRef.current;
     return () => {
+      mountedRef.current = false;
       rampRef.current?.stop();
       terminateHelpers();
       workerRef.current?.terminate();
@@ -388,6 +418,7 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
     updateJob(next.id, {
       status: 'processing',
       progress: 1,
+      progressEstimated: false,
       message: 'Opening file',
     });
     postToWorker(workerRef.current, {
@@ -405,7 +436,6 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
       if (accepted.length) {
         setJobs((current) => [...accepted, ...current]);
         setNotice(null);
-        navigator.storage?.persist?.().catch(() => {});
       }
       if (rejected.length) setNotice({ kind: 'warning', text: rejected.join('. ') });
     },
@@ -479,6 +509,7 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
         status: 'pending',
         message: runtime.status === 'ready' ? 'Waiting to retry' : 'Waiting for the browser engine',
         progress: 0,
+        progressEstimated: false,
       });
       if (runtime.status === 'error' || !workerRef.current) startWorker();
     },

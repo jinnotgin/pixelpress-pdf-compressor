@@ -18,6 +18,7 @@ export function JobRow({ job, onDownload, onCancel, onRemove, onRetry }: JobRowP
   const sizeComparison = compareSizes(job);
   const active = job.status === 'processing';
   const running = active || job.status === 'pending';
+  const percent = Math.min(100, Math.max(0, Math.round(job.progress)));
   const removable = isRemovable(job.status);
   const custom = job.settings.preset === 'custom';
   const strategyLabel = {
@@ -79,12 +80,27 @@ export function JobRow({ job, onDownload, onCancel, onRemove, onRetry }: JobRowP
           {custom && <span>JPEG {job.settings.jpegQuality}%</span>}
         </div>
         {running && (
-          <div className="progress-track" aria-label={`${Math.round(job.progress)}% complete`}>
+          <div
+            className={`progress-track ${active && job.progressEstimated ? 'is-working' : ''}`}
+            role="progressbar"
+            aria-label={`Compression progress for ${job.name}`}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={percent}
+            aria-valuetext={`${percent}% — ${job.message}`}
+          >
             <div className="progress-fill" style={{ transform: `scaleX(${job.progress / 100})` }} />
           </div>
         )}
         {job.status !== 'done' && (
-          <p className={`job-detail ${job.status === 'error' ? 'error' : ''}`}>{job.message}</p>
+          <div className="job-status-row">
+            <p className={`job-detail ${job.status === 'error' ? 'error' : ''}`}>{job.message}</p>
+            {active && (
+              <span className="job-percent" aria-hidden="true">
+                {percent}%
+              </span>
+            )}
+          </div>
         )}
         {job.warning && (
           <p className="job-warning">

@@ -14,6 +14,33 @@ export function isOpfsAvailable(): boolean {
   return typeof navigator !== 'undefined' && !!navigator.storage?.getDirectory;
 }
 
+export type PersistentStorageResult = 'already-persisted' | 'granted' | 'denied' | 'unavailable';
+
+export interface PersistentStorageManager {
+  persisted?: () => Promise<boolean>;
+  persist?: () => Promise<boolean>;
+}
+
+/**
+ * Checks whether browser storage is already persistent and requests persistence
+ * if not, keeping method calls bound to `storage` for WebIDL compatibility.
+ */
+export async function requestPersistentStorage(
+  storage: PersistentStorageManager | undefined = typeof navigator !== 'undefined'
+    ? navigator.storage
+    : undefined,
+): Promise<PersistentStorageResult> {
+  if (!storage?.persist) return 'unavailable';
+  try {
+    if (storage.persisted && (await storage.persisted())) {
+      return 'already-persisted';
+    }
+    return (await storage.persist()) ? 'granted' : 'denied';
+  } catch {
+    return 'unavailable';
+  }
+}
+
 export async function readOpfsFile(path: string): Promise<File> {
   const parts = path.split('/').filter(Boolean);
   const filename = parts.pop();

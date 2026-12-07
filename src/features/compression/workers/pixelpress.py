@@ -2254,6 +2254,8 @@ def pp_begin_finalize(job_id, image_dpi):
     job["image_plan"] = []
     job["image_cache"] = {}
     job["image_dpi"] = int(image_dpi or 0)
+    job["acrobat_checked"] = False
+    job["resized_pages"] = []
     if output is not source:
         try:
             metadata = source.metadata
@@ -2277,6 +2279,7 @@ def pp_begin_finalize(job_id, image_dpi):
         "images": len(job["image_plan"]),
         "embedded": embedded,
         "pages": job["pages"],
+        "imagePixels": [info["pixels"] for info in job["image_plan"]],
     })
 
 
@@ -2507,12 +2510,22 @@ def _pp_fit_acrobat_pages(job, scratch_path=None):
     return oversized
 
 
-def pp_save_output(job_id, output_path):
-    """Write and verify the PDF, reporting every warning finalisation collected."""
+def pp_fit_acrobat_pages(job_id, scratch_path):
+    """Fit any oversized pages within Adobe Acrobat's 200-inch coordinate limit."""
     job = _PP_JOBS[job_id]
     pymupdf.TOOLS.store_shrink(100)
-    resized = _pp_fit_acrobat_pages(job, f"{output_path}.acrobat-src.pdf")
+    resized = _pp_fit_acrobat_pages(job, scratch_path)
     pymupdf.TOOLS.store_shrink(100)
+    job["resized_pages"] = resized
+    job["acrobat_checked"] = True
+    return json.dumps({"resizedPages": resized})
+
+
+def pp_write_output(job_id, output_path):
+    """Write the compressed PDF to `output_path`, fitting oversized pages if needed."""
+    job = _PP_JOBS[job_id]
+    if not job.get("acrobat_checked"):
+        pp_fit_acrobat_pages(job_id, f"{output_path}.acrobat-src.pdf")
     save_options = _PP_IMAGE_SAVE_OPTIONS
     if job.get("image_dpi"):
         output = job["output"]
@@ -2534,6 +2547,12 @@ def pp_save_output(job_id, output_path):
             save_options = {**_PP_IMAGE_SAVE_OPTIONS, "deflate_images": False}
     job["output"].save(output_path, **save_options)
     pymupdf.TOOLS.store_shrink(100)
+    return json.dumps({"size": os.path.getsize(output_path)})
+
+
+def pp_verify_output(job_id, output_path):
+    """Re-open `output_path` to verify page count and Acrobat size limits."""
+    job = _PP_JOBS[job_id]
     with pymupdf.open(output_path) as verification:
         if len(verification) != job["pages"]:
             raise RuntimeError("The output page count did not match the source PDF.")
@@ -2544,8 +2563,15 @@ def pp_save_output(job_id, output_path):
         "size": os.path.getsize(output_path),
         "warning": " ".join(warnings) if warnings else None,
         "recoveredPages": job.get("recovered_pages") or [],
-        "resizedPages": resized,
+        "resizedPages": job.get("resized_pages") or [],
     })
+
+
+def pp_save_output(job_id, output_path):
+    """Write and verify the PDF, reporting every warning finalisation collected."""
+    pp_fit_acrobat_pages(job_id, f"{output_path}.acrobat-src.pdf")
+    pp_write_output(job_id, output_path)
+    return pp_verify_output(job_id, output_path)
 
 
 def pp_close(job_id):

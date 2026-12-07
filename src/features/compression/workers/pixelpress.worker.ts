@@ -11,6 +11,8 @@
  * single-file `pixelpress-browser.html`.
  */
 import {
+  FINALIZE_SCAN_MAX_BAND,
+  FINALIZE_SCAN_NO_IMAGE_MAX_BAND,
   FINALIZE_SCAN_SHARE,
   IMAGE_DETAIL_TARGETS,
   OCR_LANGUAGE_LABELS,
@@ -35,7 +37,18 @@ import {
   isRuntimeBoundsTrap,
   recoveryForFatalError,
 } from '../utils/worker-recovery';
-import { splitBand } from '../utils/progress-estimate';
+import {
+  computeOutputStart,
+  estimateAcrobatFitMs,
+  estimateOpenMs,
+  estimateSaveMs,
+  estimateVerifyMs,
+  imageProgressWeight,
+  ocrInitFraction,
+  splitBand,
+  splitBandWithMinimums,
+  weightedRanges,
+} from '../utils/progress-estimate';
 import {
   planHelperWorkers,
   planOcrConcurrency,
@@ -59,6 +72,12 @@ let ocrPoolProgress: {
   completedTiles: number;
   activeBySlot: Map<number, { page: number; pages: number; progress: number }>;
 } | null = null;
+let ocrInitProgress: {
+  jobId: string;
+  from: number;
+  to: number;
+  languageLabel: string;
+} | null = null;
 
 interface HelperClient {
   id: number;
@@ -81,6 +100,22 @@ function send(type: string, payload: Record<string, unknown> = {}): void {
   self.postMessage({ type, ...payload });
 }
 
+function sendEstimate(
+  id: string,
+  from: number,
+  to: number,
+  etaMs: number,
+  message: string,
+): void {
+  send('progress-estimate', {
+    id,
+    from,
+    to,
+    etaMs: Math.round(etaMs),
+    message,
+  });
+}
+
 function round1(value: number): number {
   return Math.round(value * 10) / 10;
 }
@@ -88,34 +123,19 @@ function round1(value: number): number {
 /**
  * The fixed boundaries of the bar. Everything up to `pagesStart` costs roughly
  * the same whatever the job is doing, so those bands are constants; the split
- * of `pagesStart`-`processingEnd` between the per-page pass and finalisation
- * depends entirely on the strategy and is worked out per job by `splitBand`.
+ * of `pagesStart` to `processingEnd` between the per-page pass and finalisation
+ * depends on the strategy and document weight, and `processingEnd` leaves extra
+ * headroom for large OPFS copies before `outputEnd`.
  */
 const PROGRESS = {
   stageStart: 1,
   stageEnd: 4,
   analysisStart: 4,
-  analysisEnd: 8,
-  /** Where the per-page pass begins. Where it ends depends on the job. */
-  pagesStart: 8,
-  /** Where processing ends and the result is written out. */
-  processingEnd: 96,
-  outputStart: 96,
+  analysisLoopEnd: 8.5,
+  analysisEnd: 10,
+  pagesStart: 10,
   outputEnd: 99,
 } as const;
-
-/**
- * The single scale for the per-page pass. Every page owns an equal slice of the
- * pages band whichever branch (OCR, flatten, preserve) handles it, and
- * `fraction` is how far through that page we are, so the bar never rewinds when
- * the branch changes from one page to the next. `end` is where the band stops,
- * which the job works out from its own mix of pages.
- */
-function pageProgress(page: number, pages: number, fraction: number, end: number): number {
-  return round1(
-    PROGRESS.pagesStart + ((page + fraction) / Math.max(pages, 1)) * (end - PROGRESS.pagesStart),
-  );
-}
 
 function safeMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : String(error);
@@ -278,8 +298,9 @@ async function persistMemFile(
   memPath: string,
   outputName: string,
   metadata: Record<string, unknown>,
-  from: number = PROGRESS.outputStart,
+  from: number = 96,
 ): Promise<{ size: number; opfsPath: string }> {
+  send('progress', { id: jobId, progress: from, message: 'Saving result locally' });
   const extension = outputName.split('.').pop();
   const opfsPath = `pixelpress/jobs/${jobId}/output.${extension}`;
   const { directory, filename } = await directoryForPath(opfsPath, true);
@@ -332,7 +353,7 @@ async function deliverPdfResult({
   textSummary,
   usedOriginal,
   opfsAvailable,
-  progressFrom = PROGRESS.outputStart,
+  progressFrom = 96,
 }: {
   jobId: string;
   sourcePath: string;
@@ -367,6 +388,7 @@ async function deliverPdfResult({
     }
   }
 
+  send('progress', { id: jobId, progress: progressFrom, message: 'Preparing download' });
   const bytes: Uint8Array = pyodide.FS.readFile(sourcePath);
   const transferable =
     bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
@@ -454,6 +476,14 @@ function openReadyHelpers(job: { id: string; file: File; settingsJson: string })
   for (const client of helperClients.values()) {
     if (client.booted) void openHelperForJob(client, job);
   }
+}
+
+function readyHelperCount(jobId: string): number {
+  let count = 0;
+  for (const client of helperClients.values()) {
+    if (client.booted && client.openedJobId === jobId) count += 1;
+  }
+  return count;
 }
 
 async function closeHelpersForJob(jobId: string): Promise<void> {
@@ -589,26 +619,50 @@ function setupHelperPort(port: MessagePort): void {
 async function getOCRWorkers(
   jobId: string,
   progressAt: number,
+  progressTo: number,
   language: ResolvedSettings['ocrLanguage'],
   desiredCount: number,
 ): Promise<any[]> {
+  const languageLabel = OCR_LANGUAGE_LABELS[language];
   if (!createOCRWorker) {
-    const languageLabel = OCR_LANGUAGE_LABELS[language];
-    send('progress', {
-      id: jobId,
-      progress: progressAt,
-      message: `Loading the ${languageLabel} text recognition model for the first time`,
-    });
+    sendEstimate(
+      jobId,
+      progressAt,
+      round1(progressAt + (progressTo - progressAt) * 0.2),
+      1500,
+      `Loading the ${languageLabel} text recognition model for the first time`,
+    );
     const tesseractModule: any = await import(/* @vite-ignore */ TESSERACT_URL);
     const tesseractAPI = tesseractModule.default || tesseractModule;
     createOCRWorker = tesseractAPI.createWorker || tesseractModule.createWorker;
     if (typeof createOCRWorker !== 'function') {
       throw new Error('The text recognition module loaded without a createWorker API.');
     }
+  } else if (ocrWorkers.length < desiredCount) {
+    sendEstimate(
+      jobId,
+      progressAt,
+      progressTo,
+      800,
+      `Starting ${languageLabel} text recognition`,
+    );
   }
   const makeWorker = (slot: number) =>
     createOCRWorker!(language, 1, {
       logger(message: any) {
+        if (ocrInitProgress && slot === 0) {
+          const initFrac = ocrInitFraction(String(message.status ?? ''), Number(message.progress));
+          if (initFrac !== null) {
+            send('progress', {
+              id: ocrInitProgress.jobId,
+              progress: round1(
+                ocrInitProgress.from + initFrac * (ocrInitProgress.to - ocrInitProgress.from),
+              ),
+              message: `Loading the ${ocrInitProgress.languageLabel} text recognition model`,
+            });
+            return;
+          }
+        }
         if (!ocrPoolProgress || message.status !== 'recognizing text') return;
         const slotInfo = ocrPoolProgress.activeBySlot.get(slot);
         if (!slotInfo) return;
@@ -630,17 +684,22 @@ async function getOCRWorkers(
       },
     });
 
-  // Boot the first worker first so the language model is cached before parallel workers initialize.
-  if (ocrWorkers.length === 0 && desiredCount > 0) {
-    ocrWorkers.push(await makeWorker(0));
-  }
-  if (ocrWorkers.length < desiredCount) {
-    const extras = await Promise.all(
-      Array.from({ length: desiredCount - ocrWorkers.length }, (_, offset) =>
-        makeWorker(ocrWorkers.length + offset),
-      ),
-    );
-    ocrWorkers.push(...extras);
+  ocrInitProgress = { jobId, from: progressAt, to: progressTo, languageLabel };
+  try {
+    // Boot the first worker first so the language model is cached before parallel workers initialize.
+    if (ocrWorkers.length === 0 && desiredCount > 0) {
+      ocrWorkers.push(await makeWorker(0));
+    }
+    if (ocrWorkers.length < desiredCount) {
+      const extras = await Promise.all(
+        Array.from({ length: desiredCount - ocrWorkers.length }, (_, offset) =>
+          makeWorker(ocrWorkers.length + offset),
+        ),
+      );
+      ocrWorkers.push(...extras);
+    }
+  } finally {
+    ocrInitProgress = null;
   }
   return ocrWorkers.slice(0, desiredCount);
 }
@@ -711,8 +770,14 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
     let readableFile = file;
     let opened: any;
     try {
+      sendEstimate(
+        id,
+        PROGRESS.stageStart,
+        PROGRESS.stageEnd,
+        estimateOpenMs(file.size),
+        'Opening PDF',
+      );
       mounted = mountInput(id, readableFile);
-      send('progress', { id, progress: PROGRESS.stageEnd, message: 'Inspecting PDF' });
       opened = JSON.parse(callPython('pp_open', id, mounted.inputPath, settingsJson));
     } catch (directError) {
       if (mounted) {
@@ -730,11 +795,13 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
         });
         throw directError;
       }
+      send('progress', { id, progress: PROGRESS.stageEnd, message: 'Opening PDF' });
       mounted = mountInput(id, readableFile);
       opened = JSON.parse(callPython('pp_open', id, mounted.inputPath, settingsJson));
     }
     const pages: number = opened.pages;
     if (!pages) throw new Error('This PDF has no pages.');
+    send('progress', { id, progress: PROGRESS.stageEnd, message: 'Inspecting PDF' });
 
     outputPath = `/tmp/pixelpress-${id}.pdf`;
     const baseName = file.name.replace(/\.pdf$/i, '') || 'document';
@@ -821,13 +888,16 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
       }
     }
 
+    const analysisLoopEnd =
+      settings.strategy === 'auto' ? PROGRESS.analysisLoopEnd : PROGRESS.analysisEnd;
     const analyses: PageAnalysis[] = [];
     for (let page = 0; page < pages; page += 1) {
       send('progress', {
         id,
-        progress:
+        progress: round1(
           PROGRESS.analysisStart +
-          Math.round(((page + 1) / pages) * (PROGRESS.analysisEnd - PROGRESS.analysisStart)),
+            ((page + 1) / pages) * (analysisLoopEnd - PROGRESS.analysisStart),
+        ),
         message: `Checking searchable text · page ${page + 1} of ${pages}`,
       });
       const analysis = JSON.parse(
@@ -837,20 +907,37 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
     }
 
     const flattenPlanJsons = new Map<number, string>();
-    const pageDecisions = analyses.map((analysis, page) => {
-      const decision = explainPageStrategy(settings.strategy, analysis);
-      if (settings.strategy !== 'auto' || decision.strategy !== 'flatten') return decision;
+    const initialDecisions = analyses.map((analysis) =>
+      explainPageStrategy(settings.strategy, analysis),
+    );
+    const autoFlattenCandidates =
+      settings.strategy === 'auto'
+        ? initialDecisions
+            .map((decision, page) => (decision.strategy === 'flatten' ? page : -1))
+            .filter((page) => page >= 0)
+        : [];
+    const planRanges = weightedRanges(
+      PROGRESS.analysisLoopEnd,
+      PROGRESS.analysisEnd,
+      autoFlattenCandidates.map(() => 1),
+    );
+    const pageDecisions = [...initialDecisions];
+    autoFlattenCandidates.forEach((page, index) => {
+      const [planStart, planEnd] = planRanges[index];
+      const planMessage = `Planning layout · page ${page + 1} of ${pages}`;
+      sendEstimate(id, planStart, planEnd, 350, planMessage);
       const planJson = String(callPython('pp_plan_flatten_page', id, page, true));
       const plan = JSON.parse(planJson);
       if (plan.tiles === 1) {
         flattenPlanJsons.set(page, planJson);
-        return decision;
+      } else {
+        pageDecisions[page] = {
+          ...pageDecisions[page],
+          strategy: 'optimize' as const,
+          reason: `Preserved native detail because flattening at ${Math.round(plan.dpi)} DPI would require ${plan.tiles} regions (${plan.width} × ${plan.height} pixels).`,
+        };
       }
-      return {
-        ...decision,
-        strategy: 'optimize' as const,
-        reason: `Preserved native detail because flattening at ${Math.round(plan.dpi)} DPI would require ${plan.tiles} regions (${plan.width} × ${plan.height} pixels).`,
-      };
+      send('progress', { id, progress: planEnd, message: planMessage });
     });
     const pageStrategies = pageDecisions.map((decision) => decision.strategy);
     const needsOcr = analyses.map(
@@ -906,28 +993,9 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
     }
 
     // Now that every page's branch is known, the per-page pass and finalisation
-    // can be sized against each other. The two strategies sit at opposite ends:
-    // flattening spends everything rasterising pages and reaches no image pass,
-    // while preserving copies pages in milliseconds (or skips copying when all
-    // pages stay native) and does its real work on the embedded images afterwards.
-    const pagesEta = pageStrategies.reduce(
-      (total, strategy, page) =>
-        total +
-        (strategy === 'flatten' ? ETA.flattenPage : allNative ? 0 : ETA.preservePage) +
-        (needsOcr[page] ? ETA.ocrPage : 0),
-      0,
-    );
-    // Only preserved pages reach the image passes; the rest is writing the file.
-    const finalizeEta =
-      ETA.saveBase +
-      (nativePages.length > 0
-        ? ETA.nativeBase + ETA.imagePerImage * nativePages.length
-        : 0);
-    const [pagesEnd] = splitBand(PROGRESS.pagesStart, PROGRESS.processingEnd, [
-      pagesEta,
-      finalizeEta,
-    ]);
-
+    // can be sized against each other, while reserving a guaranteed minimum save
+    // slice so `save(garbage=4)` never collapses to 0% width on large jobs.
+    const processingEnd = computeOutputStart(file.size);
     const flattenPages = pageStrategies
       .map((strategy, page) => ({ strategy, page }))
       .filter(({ strategy }) => strategy === 'flatten')
@@ -941,6 +1009,28 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
       0,
     );
     const ocrEta = ocrPageIndices.length * ETA.ocrPage;
+    const pagesEta = buildEta + ocrEta;
+
+    const saveEstimateInput = {
+      fileBytes: file.size,
+      pages,
+      nativePages: nativePages.length,
+      flattenedPages: flattenPages.length,
+    };
+    const acrobatEta = opened.oversizedPages?.length ? estimateAcrobatFitMs(saveEstimateInput) : 0;
+    const writeEta = estimateSaveMs(saveEstimateInput);
+    const verifyEta = estimateVerifyMs(saveEstimateInput);
+    const saveTotalEta = acrobatEta + writeEta + verifyEta;
+    const hasImagePass = nativePages.length > 0 && !fallbacks.includes('skip-image-optimization');
+    const finalizeEta =
+      saveTotalEta + (hasImagePass ? ETA.nativeBase + ETA.imagePerImage * nativePages.length : 0);
+    const minSaveBand = Math.min(12, Math.max(8, (processingEnd - PROGRESS.pagesStart) * 0.12));
+    const [pagesEnd] = splitBandWithMinimums(
+      PROGRESS.pagesStart,
+      processingEnd,
+      [pagesEta, finalizeEta],
+      [0, minSaveBand],
+    );
     const [buildEnd] = splitBand(PROGRESS.pagesStart, pagesEnd, [buildEta, ocrEta]);
 
     if (flattenPages.length >= 4) {
@@ -1011,6 +1101,16 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
         return flattenHelpers.values();
       };
 
+      const firstFlattenEnd = round1(
+        PROGRESS.pagesStart + (buildEnd - PROGRESS.pagesStart) / flattenPages.length,
+      );
+      sendEstimate(
+        id,
+        PROGRESS.pagesStart,
+        firstFlattenEnd,
+        ETA.flattenPage,
+        `Flattening · 0 of ${flattenPages.length} vector pages`,
+      );
       await runDynamicPool(flattenPages, {
         helpers: getFlattenHelpers,
         runLocal: async (pageIndex) =>
@@ -1030,40 +1130,63 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
           completedFlatten.set(pageIndex, built);
           flushReadyPages();
           flattenedCompleted += 1;
-          send('progress', {
-            id,
-            progress: round1(
+          const donePos = round1(
+            PROGRESS.pagesStart +
+              (flattenedCompleted / flattenPages.length) * (buildEnd - PROGRESS.pagesStart),
+          );
+          const label = `Flattening · ${flattenedCompleted} of ${flattenPages.length} vector pages`;
+          send('progress', { id, progress: donePos, message: label });
+          if (flattenedCompleted < flattenPages.length) {
+            const nextPos = round1(
               PROGRESS.pagesStart +
-                (flattenedCompleted / flattenPages.length) * (buildEnd - PROGRESS.pagesStart),
-            ),
-            message: `Flattening · ${flattenedCompleted} of ${flattenPages.length} vector pages`,
-          });
+                ((flattenedCompleted + 1) / flattenPages.length) * (buildEnd - PROGRESS.pagesStart),
+            );
+            const activeWorkers = 1 + readyHelperCount(id);
+            sendEstimate(
+              id,
+              donePos,
+              nextPos,
+              Math.max(400, ETA.flattenPage / Math.max(1, activeWorkers)),
+              label,
+            );
+          }
         },
       });
       flushReadyPages();
     } else {
+      const pageWeights = pageStrategies.map((strategy) =>
+        strategy === 'flatten' ? ETA.flattenPage : allNative ? 0 : ETA.preservePage,
+      );
+      const pageRanges = weightedRanges(PROGRESS.pagesStart, buildEnd, pageWeights);
       for (let page = 0; page < pages; page += 1) {
         const analysis = analyses[page];
         const flattened = pageStrategies[page] === 'flatten';
+        const [pageStart, pageEnd] = pageRanges[page];
         if (flattened) {
           // A single huge page can be dozens of tiles, so the bar advances per
           // tile rather than per page — otherwise it sits still for minutes.
           const label = `Flattening · page ${page + 1} of ${pages}`;
-          send('progress', {
-            id,
-            progress: pageProgress(page, pages, 0, buildEnd),
-            message: label,
-          });
+          send('progress', { id, progress: pageStart, message: label });
           const flatten = JSON.parse(callPython('pp_begin_flatten_page', id, page));
+          const tileRanges = weightedRanges(
+            pageStart,
+            pageEnd,
+            Array.from({ length: Math.max(1, flatten.tiles) }, () => 1),
+          );
           for (let tile = 0; tile < flatten.tiles; tile += 1) {
-            callPython('pp_flatten_tile', id, tile);
-            send('progress', {
+            const [tileStart, tileEnd] = tileRanges[tile];
+            const tileMessage =
+              `${label} · ${Math.round(flatten.dpi)} DPI` +
+              (flatten.tiles > 1 ? ` · region ${tile + 1} of ${flatten.tiles}` : '');
+            sendEstimate(
               id,
-              progress: pageProgress(page, pages, (tile + 1) / flatten.tiles, buildEnd),
-              message:
-                `${label} · ${Math.round(flatten.dpi)} DPI` +
-                (flatten.tiles > 1 ? ` · region ${tile + 1} of ${flatten.tiles}` : ''),
-            });
+              tileStart,
+              tileEnd,
+              Math.max(300, ETA.flattenPage / Math.max(1, flatten.tiles)),
+              tileMessage,
+            );
+            callPython('pp_flatten_tile', id, tile);
+            send('progress', { id, progress: tileEnd, message: tileMessage });
           }
           callPython('pp_finish_flatten_page', id, analysis.usable);
           if (!needsOcr[page]) {
@@ -1074,7 +1197,7 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
           if (!allNative) {
             send('progress', {
               id,
-              progress: pageProgress(page, pages, 1, buildEnd),
+              progress: pageEnd,
               message: `Preserving · page ${page + 1} of ${pages}`,
             });
             callPython('pp_copy_original_page', id, page, page === lastOriginalPage);
@@ -1088,6 +1211,11 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
     }
 
     if (ocrPageIndices.length > 0) {
+      send('progress', {
+        id,
+        progress: buildEnd,
+        message: 'Preparing pages for text recognition',
+      });
       const remainingTiles = new Map<number, number>();
       const tileTasks: Array<{ page: number; tile: number; dpi: number }> = [];
       for (const page of ocrPageIndices) {
@@ -1104,16 +1232,21 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
         deviceMemory,
         ocrTasks: tileTasks.length,
       });
+      const needsOcrInit = !createOCRWorker || ocrWorkers.length < ocrConcurrency;
+      const ocrInitEnd = needsOcrInit
+        ? round1(buildEnd + Math.min(4, (pagesEnd - buildEnd) * 0.12))
+        : buildEnd;
       const recognizers = await getOCRWorkers(
         id,
         buildEnd,
+        ocrInitEnd,
         settings.ocrLanguage,
         ocrConcurrency,
       );
       const totalTiles = Math.max(tileTasks.length, 1);
       ocrPoolProgress = {
         jobId: id,
-        from: buildEnd,
+        from: ocrInitEnd,
         to: pagesEnd,
         totalTiles,
         completedTiles: 0,
@@ -1154,7 +1287,8 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
             send('progress', {
               id,
               progress: round1(
-                buildEnd + (ocrPoolProgress.completedTiles / totalTiles) * (pagesEnd - buildEnd),
+                ocrInitEnd +
+                  (ocrPoolProgress.completedTiles / totalTiles) * (pagesEnd - ocrInitEnd),
               ),
               message: `Reading text · page ${task.page + 1} of ${pages}`,
             });
@@ -1190,33 +1324,41 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
     const optimiseLabel = pageStrategies.every((strategy) => strategy === 'flatten')
       ? 'Optimising flattened PDF'
       : 'Optimising PDF structure and embedded resources';
-    // Three of the four stages below disappear into one blocking PyMuPDF call,
-    // so the UI thread animates their bands from an estimate instead. Each
-    // estimate is superseded the moment a real progress message arrives.
-    const estimate = (from: number, to: number, etaMs: number, message: string): void =>
-      send('progress-estimate', { id, from, to, etaMs: Math.round(etaMs), message });
-    // The scan runs before its own cost can be measured, so it takes a small
-    // fixed cut and the stages it sizes divide up what is left.
-    const scanEnd = round1(pagesEnd + (PROGRESS.processingEnd - pagesEnd) * FINALIZE_SCAN_SHARE);
-    estimate(
-      pagesEnd,
-      scanEnd,
-      ETA.nativeBase + ETA.preservePage * pages,
-      'Preparing pages for optimisation',
-    );
     // Only preserved pages carry embedded images worth reworking; a fully
     // flattened document has already been re-encoded page by page. OCR is text-only.
     const imageDpi =
       nativePages.length > 0 && !fallbacks.includes('skip-image-optimization')
         ? IMAGE_DETAIL_TARGETS[settings.imageDetail]
         : null;
+    const finalizeSpan = Math.max(0, processingEnd - pagesEnd);
+    const scanCap = imageDpi ? FINALIZE_SCAN_MAX_BAND : FINALIZE_SCAN_NO_IMAGE_MAX_BAND;
+    const scanEnd = round1(pagesEnd + Math.min(scanCap, finalizeSpan * FINALIZE_SCAN_SHARE));
+    sendEstimate(
+      id,
+      pagesEnd,
+      scanEnd,
+      ETA.nativeBase + (imageDpi ? ETA.preservePage * pages : 0),
+      imageDpi ? 'Scanning embedded images' : optimiseLabel,
+    );
     fatalRiskPhase = imageDpi ? 'image-optimization' : null;
     const plan = JSON.parse(callPython('pp_begin_finalize', id, imageDpi));
-    // Every supported raster is rewritten individually; only saving is opaque.
+    // Every supported raster is rewritten individually; Acrobat fit, save, and verify run as staged estimates.
     const plannedImages = Number(plan.images) || 0;
+    const imagePixels: number[] = Array.isArray(plan.imagePixels)
+      ? plan.imagePixels.map((value: unknown) => Number(value) || 0)
+      : [];
+    const imageGroups =
+      plannedImages >= 6
+        ? (JSON.parse(callPython('pp_prepare_parallel_images', id)) as ParallelImageGroup[])
+        : null;
     const imagesEta = plannedImages * ETA.imagePerImage;
-    const saveEta = ETA.saveBase;
-    const [imagesEnd] = splitBand(scanEnd, PROGRESS.processingEnd, [imagesEta, saveEta]);
+    const minSaveWidth = Math.min(minSaveBand, Math.max(0, processingEnd - scanEnd));
+    const [imagesEnd] = splitBandWithMinimums(
+      scanEnd,
+      processingEnd,
+      [imagesEta, saveTotalEta],
+      [0, minSaveWidth],
+    );
     send('progress', {
       id,
       progress: scanEnd,
@@ -1225,10 +1367,6 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
           ? `Optimising ${plannedImages} embedded ${plannedImages === 1 ? 'image' : 'images'}`
           : optimiseLabel,
     });
-    const imageGroups =
-      plannedImages >= 6
-        ? (JSON.parse(callPython('pp_prepare_parallel_images', id)) as ParallelImageGroup[])
-        : null;
     const imgHelperCount = imageGroups
       ? planHelperWorkers({
           hardwareConcurrency,
@@ -1240,8 +1378,25 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
     if (imageGroups && imgHelperCount > 0 && imageGroups.length >= 6) {
       send('ensure-helpers', { count: imgHelperCount });
       openReadyHelpers({ id, file: readableFile, settingsJson });
+      let completedGroups = 0;
       let completedImages = 0;
+      let completedWeight = 0;
       let imageAborted = false;
+      const groupWeights = imageGroups.map((group) => imageProgressWeight(group.info.pixels));
+      const totalWeight = Math.max(
+        1,
+        groupWeights.reduce((sum, weight) => sum + weight, 0),
+      );
+      const firstImageEnd = round1(
+        scanEnd + (groupWeights[0] / totalWeight) * (imagesEnd - scanEnd),
+      );
+      sendEstimate(
+        id,
+        scanEnd,
+        firstImageEnd,
+        Math.max(400, ETA.imagePerImage),
+        `Optimising ${plannedImages} embedded images`,
+      );
       const imageHelpers = new Map<number, PoolHelper<ParallelImageGroup, Uint8Array | null>>();
       const getImageHelpers = () => {
         for (const client of helperClients.values()) {
@@ -1324,31 +1479,75 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
             }
             throw error;
           }
+          completedGroups += 1;
           completedImages += 1 + group.duplicateXrefs.length;
-          send('progress', {
-            id,
-            progress: round1(
-              scanEnd + (Math.min(completedImages, plannedImages) / plannedImages) * (imagesEnd - scanEnd),
-            ),
-            message: `Recompressing · image ${Math.min(completedImages, plannedImages)} of ${plannedImages}`,
-          });
+          completedWeight +=
+            groupWeights[group.groupIndex] ?? imageProgressWeight(group.info.pixels);
+          const donePos = round1(
+            scanEnd + Math.min(1, completedWeight / totalWeight) * (imagesEnd - scanEnd),
+          );
+          const message = `Recompressing · image ${Math.min(completedImages, plannedImages)} of ${plannedImages}`;
+          send('progress', { id, progress: donePos, message });
+          if (completedGroups < imageGroups.length && !imageAborted) {
+            const remainingGroups = imageGroups.length - completedGroups;
+            const nextPos = round1(donePos + ((imagesEnd - donePos) / remainingGroups) * 0.85);
+            const activeWorkers = 1 + readyHelperCount(id);
+            sendEstimate(
+              id,
+              donePos,
+              nextPos,
+              Math.max(350, ETA.imagePerImage / Math.max(1, activeWorkers)),
+              message,
+            );
+          }
         },
       });
-    } else {
+    } else if (plannedImages > 0) {
+      const imageWeights = Array.from({ length: plannedImages }, (_, index) =>
+        imageProgressWeight(imagePixels[index] ?? 0),
+      );
+      const imageRanges = weightedRanges(scanEnd, imagesEnd, imageWeights);
       for (let image = 0; image < plannedImages; image += 1) {
-        send('progress', {
+        const [imgStart, imgEnd] = imageRanges[image];
+        const imgMessage = `Recompressing · image ${image + 1} of ${plannedImages}`;
+        sendEstimate(
           id,
-          progress: round1(scanEnd + (image / plannedImages) * (imagesEnd - scanEnd)),
-          message: `Recompressing · image ${image + 1} of ${plannedImages}`,
-        });
+          imgStart,
+          imgEnd,
+          Math.max(200, Math.round(ETA.imagePerImage * (imageWeights[image] / 1_500_000))),
+          imgMessage,
+        );
         // A failure discards the rest of the plan, so stepping further would
         // report images that are no longer going to be touched.
         if (JSON.parse(callPython('pp_optimize_image', id, image)).stopped) break;
+        send('progress', { id, progress: imgEnd, message: imgMessage });
       }
     }
-    estimate(imagesEnd, PROGRESS.processingEnd, saveEta, 'Writing compressed PDF');
-    const finalized = JSON.parse(callPython('pp_save_output', id, outputPath));
+    const saveBand = Math.max(0, processingEnd - imagesEnd);
+    const [acrobatEnd, writeEnd] = splitBandWithMinimums(
+      imagesEnd,
+      processingEnd,
+      [acrobatEta, writeEta, verifyEta],
+      [
+        acrobatEta > 0 ? Math.min(2, saveBand * 0.2) : 0,
+        0,
+        Math.min(2, saveBand * 0.15),
+      ],
+    );
+    if (acrobatEta > 0) {
+      sendEstimate(id, imagesEnd, acrobatEnd, acrobatEta, 'Fitting oversized pages for Acrobat');
+    }
+    callPython('pp_fit_acrobat_pages', id, `${outputPath}.acrobat-src.pdf`);
+    sendEstimate(id, acrobatEnd, writeEnd, writeEta, 'Writing compressed PDF');
+    callPython('pp_write_output', id, outputPath);
+    sendEstimate(id, writeEnd, processingEnd, verifyEta, 'Verifying compressed PDF');
+    const finalized = JSON.parse(callPython('pp_verify_output', id, outputPath));
     fatalRiskPhase = null;
+    send('progress', {
+      id,
+      progress: processingEnd,
+      message: opfsAvailable ? 'Saving result locally' : 'Preparing download',
+    });
     if (finalized.warning) send('warning', { id, message: finalized.warning });
     if (Array.isArray(finalized.recoveredPages)) {
       for (const page of finalized.recoveredPages) {
@@ -1401,6 +1600,7 @@ async function processJob({ id, file, settings, fallbacks = [] }: ProcessRequest
       textSummary: resultTextSummary,
       usedOriginal,
       opfsAvailable,
+      progressFrom: processingEnd,
     });
   } catch (error) {
     await terminateOCR();

@@ -109,6 +109,8 @@ export interface Job {
   settings: ResolvedSettings;
   status: JobStatus;
   progress: number;
+  /** True while the bar is advancing on an estimated ramp during a blocking stage. */
+  progressEstimated?: boolean;
   message: string;
   /** Present until the job finishes; absent for history entries restored from OPFS. */
   file?: File;
