@@ -144,3 +144,55 @@ class ResolutionTests(unittest.TestCase):
         page.get_pixmap.side_effect = RuntimeError("render failed")
         self.assertEqual(pp._pp_adaptive_dpi(page, 96), 96)
         page.get_pixmap.assert_called_once()
+
+
+
+class ResolutionHelperParityTests(unittest.TestCase):
+    def test_has_short_strokes_parity(self):
+        # Blank white pixmap -> no strokes.
+        blank = pymupdf.Pixmap(pymupdf.csGRAY, (0, 0, 48, 48), False)
+        blank.clear_with(255)
+        self.assertFalse(pp._pp_has_short_strokes(blank))
+
+        # Wide stripes (10px tall dark bands -> run length > 7) -> False.
+        wide = bytearray([255] * (48 * 48))
+        for start in (2, 16, 30):
+            for y in range(start, start + 10):
+                wide[y * 48 : (y + 1) * 48] = b"\x00" * 48
+        pix_wide = pymupdf.Pixmap(pymupdf.csGRAY, 48, 48, bytes(wide), False)
+        self.assertFalse(pp._pp_has_short_strokes(pix_wide))
+
+        # 2 closed short runs + 1 open dark run touching bottom edge -> stripped -> False.
+        bottom_open = bytearray([255] * (48 * 48))
+        for start in (4, 14, 44):
+            for y in range(start, start + 4):
+                bottom_open[y * 48 : (y + 1) * 48] = b"\x00" * 48
+        pix_bottom = pymupdf.Pixmap(pymupdf.csGRAY, 48, 48, bytes(bottom_open), False)
+        self.assertFalse(pp._pp_has_short_strokes(pix_bottom))
+
+        # 3 closed short runs (4px tall) -> True.
+        fine = bytearray([255] * (48 * 48))
+        for start in (4, 14, 24):
+            for y in range(start, start + 4):
+                fine[y * 48 : (y + 1) * 48] = b"\x00" * 48
+        pix_fine = pymupdf.Pixmap(pymupdf.csGRAY, 48, 48, bytes(fine), False)
+        self.assertTrue(pp._pp_has_short_strokes(pix_fine))
+
+    def test_rank_filter_3x3_pixel_exact_parity(self):
+        import random
+        from PIL import Image, ImageChops, ImageFilter
+
+        rng = random.Random(7)
+        pixels = rng.randbytes(19 * 15)
+        img = Image.frombytes("L", (19, 15), pixels)
+        try:
+            self.assertEqual(
+                pp._pp_rank_filter_3x3(img, ImageChops.darker).tobytes(),
+                img.filter(ImageFilter.MinFilter(3)).tobytes(),
+            )
+            self.assertEqual(
+                pp._pp_rank_filter_3x3(img, ImageChops.lighter).tobytes(),
+                img.filter(ImageFilter.MaxFilter(3)).tobytes(),
+            )
+        finally:
+            img.close()

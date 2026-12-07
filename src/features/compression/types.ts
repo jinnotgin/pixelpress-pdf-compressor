@@ -150,7 +150,10 @@ export type WorkerInbound =
       settings: ResolvedSettings;
       fallbacks?: WorkerFallback[];
     }
-  | { type: 'remove'; id: string };
+  | { type: 'remove'; id: string }
+  | { type: 'attach-helper'; helperId: number; port: MessagePort }
+  | { type: 'helper-lost'; helperId: number }
+  | { type: 'init-helper'; helperId: number; port: MessagePort };
 
 export type WorkerOutbound =
   | { type: 'runtime'; status: RuntimeStatus; message: string; opfs?: boolean }
@@ -167,6 +170,8 @@ export type WorkerOutbound =
     }
   | { type: 'warning'; id: string; message: string }
   | { type: 'strategy-debug'; id: string; report: StrategyDebugReport }
+  | { type: 'ensure-helpers'; count: number }
+  | { type: 'terminate-helper'; helperId: number }
   | {
       type: 'done';
       id: string;

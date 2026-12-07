@@ -202,5 +202,59 @@ class OcrTests(unittest.TestCase):
         self.assertEqual(len(job['output'][0].get_images()), 1)
 
 
+class MultiPageInterleavedOcrTests(unittest.TestCase):
+    def test_multipage_interleaved_ocr_flow(self):
+        import json
+        import os
+        import tempfile
+
+        def text_overlay_pdf(word):
+            doc = pymupdf.open()
+            page = doc.new_page(width=600, height=800)
+            page.insert_text((72, 120), word, fontsize=16, render_mode=3)
+            data = doc.tobytes()
+            doc.close()
+            return data
+
+        with tempfile.TemporaryDirectory() as workspace:
+            src_path = os.path.join(workspace, "scan.pdf")
+            src = pymupdf.open()
+            src.new_page(width=600, height=800)
+            src.new_page(width=600, height=800)
+            src.save(src_path)
+            src.close()
+
+            self.addCleanup(pp.pp_close, "ocr_multi")
+            pp.pp_open("ocr_multi", src_path, json.dumps({"jpegQuality": 65}))
+            pp.pp_preserve_in_place("ocr_multi")
+
+            meta0 = json.loads(pp.pp_begin_ocr("ocr_multi", 0, 150))
+            meta1 = json.loads(pp.pp_begin_ocr("ocr_multi", 1, 150))
+            self.assertEqual(meta0["tiles"], 1)
+            self.assertEqual(meta1["tiles"], 1)
+
+            jpg1 = pp.pp_render_ocr_tile("ocr_multi", 0, None, 1)
+            jpg0 = pp.pp_render_ocr_tile("ocr_multi", 0, None, 0)
+            self.assertIsInstance(jpg0, bytes)
+            self.assertIsInstance(jpg1, bytes)
+            self.assertTrue(jpg0.startswith(b"\xff\xd8"))
+            self.assertTrue(jpg1.startswith(b"\xff\xd8"))
+
+            pp.pp_append_ocr_tile("ocr_multi", 0, text_overlay_pdf("PageOneToken"), 1)
+            pp.pp_append_ocr_tile("ocr_multi", 0, text_overlay_pdf("PageZeroToken"), 0)
+
+            self.assertGreaterEqual(pp.pp_finish_ocr("ocr_multi", 1), 1)
+            self.assertGreaterEqual(pp.pp_finish_ocr("ocr_multi", 0), 1)
+
+            out = pp._PP_JOBS["ocr_multi"]["output"]
+            text0 = out[0].get_text()
+            text1 = out[1].get_text()
+            self.assertIn("PageZeroToken", text0)
+            self.assertNotIn("PageOneToken", text0)
+            self.assertIn("PageOneToken", text1)
+            self.assertNotIn("PageZeroToken", text1)
+            self.assertEqual(pp._PP_JOBS["ocr_multi"]["ocr_pages"], {})
+
+
 if __name__ == '__main__':
     unittest.main()

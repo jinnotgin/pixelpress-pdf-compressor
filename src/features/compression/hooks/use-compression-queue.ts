@@ -19,6 +19,8 @@ import { resolveSettings } from '../utils/settings';
 import { formatTextSummary } from '../utils/text-summary';
 import { useStorageEstimate } from './use-storage-estimate';
 
+const HELPER_IDLE_TIMEOUT_MS = 60_000;
+
 const INITIAL_RUNTIME: RuntimeState = {
   status: 'loading',
   message: 'Starting browser engine',
@@ -105,6 +107,9 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
   const [notice, setNotice] = useState<Notice | null>(null);
 
   const workerRef = useRef<Worker | null>(null);
+  const helpersRef = useRef<Map<number, Worker>>(new Map());
+  const nextHelperIdRef = useRef(1);
+  const helperIdleTimerRef = useRef<number | null>(null);
   const activeRef = useRef<string | null>(null);
   const processingRef = useRef(false);
   const jobsRef = useRef<Job[]>(jobs);
@@ -142,8 +147,31 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
     rampRef.current = null;
   }, []);
 
+  const clearHelperIdleTimer = useCallback(() => {
+    if (helperIdleTimerRef.current !== null) {
+      window.clearTimeout(helperIdleTimerRef.current);
+      helperIdleTimerRef.current = null;
+    }
+  }, []);
+
+  const terminateHelpers = useCallback(
+    (notifyCoordinator = false) => {
+      clearHelperIdleTimer();
+      const coordinator = notifyCoordinator ? workerRef.current : null;
+      helpersRef.current.forEach((helper, helperId) => {
+        helper.terminate();
+        if (coordinator) {
+          postToWorker(coordinator, { type: 'helper-lost', helperId });
+        }
+      });
+      helpersRef.current.clear();
+    },
+    [clearHelperIdleTimer],
+  );
+
   const startWorker = useCallback(() => {
     stopRamp();
+    terminateHelpers();
     workerRef.current?.terminate();
     setRuntime(INITIAL_RUNTIME);
 
@@ -160,6 +188,40 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
               kind: 'error',
               text: `The browser engine could not start: ${data.message}`,
             });
+          }
+          return;
+        }
+        case 'ensure-helpers': {
+          clearHelperIdleTimer();
+          const target = Math.max(0, Math.floor(data.count));
+          while (helpersRef.current.size < target) {
+            const helperId = nextHelperIdRef.current++;
+            const helper = createPixelpressWorker(`pixelpress-helper-${helperId}`);
+            helpersRef.current.set(helperId, helper);
+            const channel = new MessageChannel();
+            helper.onerror = () => {
+              helper.terminate();
+              if (helpersRef.current.get(helperId) === helper) {
+                helpersRef.current.delete(helperId);
+                if (workerRef.current === worker) {
+                  postToWorker(worker, { type: 'helper-lost', helperId });
+                }
+              }
+            };
+            postToWorker(worker, { type: 'attach-helper', helperId, port: channel.port1 }, [
+              channel.port1,
+            ]);
+            postToWorker(helper, { type: 'init-helper', helperId, port: channel.port2 }, [
+              channel.port2,
+            ]);
+          }
+          return;
+        }
+        case 'terminate-helper': {
+          const helper = helpersRef.current.get(data.helperId);
+          if (helper) {
+            helper.terminate();
+            helpersRef.current.delete(data.helperId);
           }
           return;
         }
@@ -209,10 +271,17 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
           });
           processingRef.current = false;
           activeRef.current = null;
+          if (!jobsRef.current.some((job) => job.id !== data.id && job.status === 'pending' && job.file)) {
+            clearHelperIdleTimer();
+            helperIdleTimerRef.current = window.setTimeout(() => {
+              terminateHelpers(true);
+            }, HELPER_IDLE_TIMEOUT_MS);
+          }
           return;
         }
         case 'job-error': {
           stopRamp();
+          terminateHelpers();
           const job = jobsRef.current.find((candidate) => candidate.id === data.id);
           const fallback = data.fallback;
           if (fallback && job?.file && !job.workerFallbacks?.includes(fallback)) {
@@ -275,9 +344,10 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
       }
       processingRef.current = false;
       activeRef.current = null;
+      terminateHelpers();
       setRuntime({ status: 'error', message: 'Browser engine stopped', opfs: false });
     };
-  }, [advanceJob, updateJob, stopRamp]);
+  }, [advanceJob, clearHelperIdleTimer, stopRamp, terminateHelpers, updateJob]);
 
   restartWorkerRef.current = startWorker;
 
@@ -300,10 +370,11 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
     const urls = objectUrlsRef.current;
     return () => {
       rampRef.current?.stop();
+      terminateHelpers();
       workerRef.current?.terminate();
       urls.forEach((url) => URL.revokeObjectURL(url));
     };
-  }, [startWorker, refreshStorage, restoreHistory]);
+  }, [startWorker, refreshStorage, restoreHistory, terminateHelpers]);
 
   // Pump the queue: one pending job at a time, once the runtime is ready.
   useEffect(() => {
@@ -311,6 +382,7 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
     const next = jobs.find((job) => job.status === 'pending' && job.file);
     if (!next?.file || !workerRef.current) return;
 
+    clearHelperIdleTimer();
     processingRef.current = true;
     activeRef.current = next.id;
     updateJob(next.id, {
@@ -325,7 +397,7 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
       settings: next.settings,
       fallbacks: next.workerFallbacks,
     });
-  }, [jobs, runtime.status, updateJob]);
+  }, [jobs, runtime.status, updateJob, clearHelperIdleTimer]);
 
   const addFiles = useCallback(
     (fileList: FileList | File[] | null) => {
@@ -381,6 +453,7 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
     (id: string) => {
       const active = activeRef.current === id;
       if (active) {
+        terminateHelpers();
         workerRef.current?.terminate();
         workerRef.current = null;
         processingRef.current = false;
@@ -397,7 +470,7 @@ export function useCompressionQueue(settings: Settings): CompressionQueue {
       if (active) startWorker();
       void deleteStoredJob(id).then(refreshStorage);
     },
-    [refreshStorage, startWorker],
+    [refreshStorage, startWorker, terminateHelpers],
   );
 
   const retryJob = useCallback(

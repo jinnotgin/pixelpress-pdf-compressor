@@ -323,5 +323,135 @@ class FinalizeStageTests(unittest.TestCase):
         pp.pp_close(self.job_id)
 
 
+class ParallelFlattenStageTests(unittest.TestCase):
+    def test_standalone_flatten_and_insert_matches_sequential_with_links(self):
+        import json
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as workspace:
+            src_path = os.path.join(workspace, "source.pdf")
+            src = pymupdf.open()
+            p0 = src.new_page(width=200, height=200)
+            p0.draw_rect(pymupdf.Rect(10, 10, 180, 40), color=(0.1, 0.2, 0.8), width=2)
+            p0.insert_text((20, 70), "Hello page zero", fontsize=14)
+            p0.insert_link(
+                {
+                    "kind": pymupdf.LINK_URI,
+                    "from": pymupdf.Rect(20, 50, 140, 80),
+                    "uri": "https://example.com/p0",
+                }
+            )
+            p1 = src.new_page(width=240, height=180)
+            p1.draw_circle((120, 90), 40, color=(0.8, 0.1, 0.1), width=2)
+            p1.insert_text((20, 40), "Hello page one", fontsize=14)
+            src.save(src_path, deflate=True)
+            src.close()
+
+            settings = json.dumps(
+                {"preset": "auto", "flattenDpi": 100, "jpegQuality": 65, "restoreText": True}
+            )
+            self.addCleanup(pp.pp_close, "seq_flat")
+            self.addCleanup(pp.pp_close, "par_flat")
+            self.addCleanup(pp.pp_close, "flat_helper")
+
+            pp.pp_open("seq_flat", src_path, settings)
+            for idx in range(2):
+                plan = json.loads(pp.pp_begin_flatten_page("seq_flat", idx))
+                for t in range(plan["tiles"]):
+                    pp.pp_flatten_tile("seq_flat", t)
+                pp.pp_finish_flatten_page("seq_flat", True)
+            seq_links = json.loads(pp.pp_copy_rebuilt_links("seq_flat"))
+
+            pp.pp_open("par_flat", src_path, settings)
+            pp.pp_open_helper("flat_helper", src_path, settings)
+            for idx in range(2):
+                plan_json = pp.pp_plan_flatten_page("par_flat", idx)
+                meta_json, jpeg_list = pp.pp_flatten_page_standalone(
+                    "flat_helper", idx, True, plan_json
+                )
+                self.assertTrue(pp.pp_insert_flattened_page("par_flat", idx, meta_json, jpeg_list))
+            par_links = json.loads(pp.pp_copy_rebuilt_links("par_flat"))
+
+            self.assertEqual(par_links, seq_links)
+            self.assertEqual(par_links["copied"], 1)
+            self.assertEqual(par_links["skipped"], 0)
+
+            seq_out = pp._PP_JOBS["seq_flat"]["output"]
+            par_out = pp._PP_JOBS["par_flat"]["output"]
+            self.assertEqual(len(par_out), len(seq_out))
+            for idx in range(2):
+                self.assertEqual(par_out[idx].rect, seq_out[idx].rect)
+                self.assertEqual(len(par_out[idx].get_images()), len(seq_out[idx].get_images()))
+                self.assertEqual(par_out[idx].get_text("words"), seq_out[idx].get_text("words"))
+            self.assertEqual(
+                [lnk.get("uri") for lnk in par_out[0].get_links()],
+                ["https://example.com/p0"],
+            )
+
+    def test_mixed_document_skips_rebuilt_pages_and_maps_parallel_sources(self):
+        import io
+        import json
+        import os
+        import random
+        import tempfile
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as workspace:
+            src_path = os.path.join(workspace, "mixed.pdf")
+            rng = random.Random(5)
+            buf = io.BytesIO()
+            with Image.frombytes("RGB", (300, 300), rng.randbytes(300 * 300 * 3)) as im:
+                im.save(buf, format="JPEG", quality=95)
+
+            src = pymupdf.open()
+            p0 = src.new_page(width=200, height=200)
+            p0.draw_rect(pymupdf.Rect(10, 10, 180, 120), color=(0.2, 0.3, 0.8), width=2)
+            p0.insert_text((20, 40), "Vector page zero", fontsize=14)
+            p1 = src.new_page(width=200, height=200)
+            p1.insert_text((20, 40), "Native page one", fontsize=14)
+            p1.insert_image(pymupdf.Rect(20, 60, 120, 160), stream=buf.getvalue())
+            src.save(src_path, deflate=True)
+            src.close()
+
+            settings = json.dumps(
+                {"preset": "auto", "flattenDpi": 100, "jpegQuality": 65, "restoreText": True}
+            )
+            self.addCleanup(pp.pp_close, "mix_par")
+            self.addCleanup(pp.pp_close, "mix_helper")
+            pp.pp_open("mix_par", src_path, settings)
+            pp.pp_open_helper("mix_helper", src_path, settings)
+
+            plan_json = pp.pp_plan_flatten_page("mix_par", 0)
+            meta_json, jpegs = pp.pp_flatten_page_standalone("mix_helper", 0, True, plan_json)
+            self.assertTrue(pp.pp_insert_flattened_page("mix_par", 0, meta_json, jpegs))
+            pp.pp_copy_original_page("mix_par", 1, True)
+
+            fin = json.loads(pp.pp_begin_finalize("mix_par", 90))
+            self.assertEqual(fin["images"], 1)
+            self.assertEqual(pp._PP_JOBS["mix_par"]["image_plan"][0]["page"], 1)
+
+            groups = json.loads(pp.pp_prepare_parallel_images("mix_par"))
+            self.assertEqual(len(groups), 1)
+            info = groups[0]["info"]
+            self.assertIn("sourceXref", info)
+            self.assertIn("sourceSmask", info)
+            self.assertNotEqual(info["sourceXref"], info["xref"])
+
+            cand = pp.pp_build_image_candidate("mix_helper", json.dumps(info), 90, 65)
+            self.assertIsNotNone(cand)
+            self.assertTrue(
+                pp.pp_apply_built_image(
+                    "mix_par", info["xref"], json.dumps(groups[0]["duplicateXrefs"]), cand
+                )
+            )
+            out_path = os.path.join(workspace, "out.pdf")
+            pp.pp_save_output("mix_par", out_path)
+            with pymupdf.open(out_path) as out_doc:
+                self.assertEqual(len(out_doc[0].get_images()), 1)
+                p1_img = out_doc[1].get_images(full=True)[0]
+                self.assertEqual(p1_img[2:4], (150, 150))
+
+
 if __name__ == "__main__":
     unittest.main()

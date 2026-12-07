@@ -594,5 +594,279 @@ class ImageRewriteTests(unittest.TestCase):
             self.assertIn(x1, {info["xref"] for info in plan})
 
 
+class ParallelImageAndEncodingTests(unittest.TestCase):
+    def test_lossless_promising_thresholds_and_layouts(self):
+        import random
+        from PIL import Image
+
+        self.assertFalse(pp._pp_lossless_promising(b"\x00" * 300, 10, 10, 3, 0))
+        self.assertTrue(pp._pp_lossless_promising(b"\x00" * 30_000, 100, 100, 3, 1))
+
+        w, h, ch = 400, 400, 3
+        total = w * h * ch
+        self.assertTrue(pp._pp_lossless_promising(memoryview(bytearray(total)), w, h, ch, 5_000))
+
+        noisy = random.Random(123).randbytes(total)
+        self.assertFalse(pp._pp_lossless_promising(memoryview(noisy), w, h, ch, 5_000))
+
+        noisy_img = Image.frombytes("RGB", (w, h), noisy)
+        try:
+            self.assertFalse(pp._pp_lossless_promising(noisy_img, w, h, ch, 5_000))
+        finally:
+            noisy_img.close()
+
+        row_bytes = w * ch
+        stride = row_bytes + 17
+        padded_noisy = b"".join(
+            noisy[r * row_bytes : (r + 1) * row_bytes] + (b"\x00" * 17) for r in range(h)
+        )
+        self.assertFalse(
+            pp._pp_lossless_promising(memoryview(padded_noisy), w, h, ch, 5_000, stride=stride)
+        )
+
+    def test_encode_jpeg_subsampling_grayscale_and_no_buffer_leak(self):
+        import contextlib
+        import gc
+        import io
+        from PIL import Image, JpegImagePlugin
+
+        rgb = bytearray(64 * 64 * 3)
+        for y in range(64):
+            for x in range(64):
+                idx = (y * 64 + x) * 3
+                rgb[idx] = (x * 4) % 256
+                rgb[idx + 1] = 240 if (x // 4) % 2 else 16
+                rgb[idx + 2] = (y * 4) % 256
+        pix_rgb = pymupdf.Pixmap(pymupdf.csRGB, 64, 64, bytes(rgb), False)
+
+        gray = bytes(((x + y) * 3) % 256 for y in range(64) for x in range(64))
+        pix_gray = pymupdf.Pixmap(pymupdf.csGRAY, 64, 64, gray, False)
+
+        j420 = pp._pp_encode_jpeg(pix_rgb, 75, subsampling=2)
+        j444 = pp._pp_encode_jpeg(pix_rgb, 75, subsampling=0)
+        jgray = pp._pp_encode_jpeg(pix_gray, 75)
+
+        for data, mode, expected_sampling in [
+            (j420, "RGB", 2),
+            (j444, "RGB", 0),
+            (jgray, "L", None),
+        ]:
+            self.assertTrue(data.startswith(b"\xff\xd8"))
+            self.assertTrue(data.endswith(b"\xff\xd9"))
+            with Image.open(io.BytesIO(data)) as decoded:
+                self.assertEqual(decoded.mode, mode)
+                self.assertEqual(decoded.size, (64, 64))
+                if expected_sampling is not None:
+                    self.assertEqual(JpegImagePlugin.get_sampling(decoded), expected_sampling)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            del pix_rgb, pix_gray
+            gc.collect()
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_parallel_image_prepare_build_apply_deduplicates_like_sequential(self):
+        import json
+        import os
+        import random
+        import tempfile
+
+        def make_single_image_doc(seed):
+            import io
+            from PIL import Image
+
+            rng = random.Random(seed)
+            pixels = rng.randbytes(400 * 400 * 3)
+            buf = io.BytesIO()
+            with Image.frombytes("RGB", (400, 400), pixels) as img:
+                img.save(buf, format="JPEG", quality=95)
+            doc = pymupdf.open()
+            page = doc.new_page(width=200, height=200)
+            page.insert_image(pymupdf.Rect(0, 0, 100, 100), stream=buf.getvalue())
+            return doc
+
+        with tempfile.TemporaryDirectory() as workspace:
+            src_path = os.path.join(workspace, "source.pdf")
+            src = pymupdf.open()
+            with make_single_image_doc(11) as d1, make_single_image_doc(22) as d2, make_single_image_doc(11) as d3:
+                src.insert_pdf(d1)
+                src.insert_pdf(d2)
+                src.insert_pdf(d3)
+            for page in src:
+                for img in page.get_images():
+                    src.xref_set_key(img[0], "ColorSpace", "/DeviceRGB")
+            src.save(src_path, deflate=True)
+            src.close()
+
+            with pymupdf.open(src_path) as seq_doc:
+                pp._pp_downsample_images(seq_doc, dpi=100, quality=65)
+                seq_dims = [
+                    (img[2], img[3])
+                    for p in seq_doc
+                    for img in p.get_images(full=True)
+                ]
+
+            settings = json.dumps({"jpegQuality": 65, "imageDpi": 100})
+            self.addCleanup(pp.pp_close, "par_img")
+            self.addCleanup(pp.pp_close, "par_helper")
+            pp.pp_open("par_img", src_path, settings)
+            pp.pp_preserve_in_place("par_img")
+            pp.pp_begin_finalize("par_img", 100)
+            pp.pp_open_helper("par_helper", src_path, settings)
+
+            groups = json.loads(pp.pp_prepare_parallel_images("par_img"))
+            self.assertEqual(len(groups), 2)
+            self.assertEqual(sum(len(g["duplicateXrefs"]) for g in groups), 1)
+
+            for group in groups:
+                cand = pp.pp_build_image_candidate(
+                    "par_helper", json.dumps(group["info"]), 100, 65
+                )
+                self.assertIsNotNone(cand)
+                self.assertTrue(
+                    pp.pp_apply_built_image(
+                        "par_img",
+                        group["info"]["xref"],
+                        json.dumps(group["duplicateXrefs"]),
+                        cand,
+                    )
+                )
+
+            par_doc = pp._PP_JOBS["par_img"]["output"]
+            par_dims = [
+                (img[2], img[3])
+                for p in par_doc
+                for img in p.get_images(full=True)
+            ]
+            self.assertEqual(par_dims, seq_dims)
+
+            dup_group = next(g for g in groups if g["duplicateXrefs"])
+            primary_xref = dup_group["info"]["xref"]
+            dup_xref = dup_group["duplicateXrefs"][0]
+            self.assertEqual(
+                par_doc.xref_stream_raw(dup_xref),
+                par_doc.xref_stream_raw(primary_xref),
+            )
+
+    def test_srgb_icc_detection_and_cross_xref_deduplication(self):
+        import io
+        import json
+        import os
+        import random
+        import tempfile
+        from PIL import Image
+
+        rng = random.Random(99)
+        pixels = rng.randbytes(400 * 400 * 3)
+        jpeg_buf = io.BytesIO()
+        with Image.frombytes("RGB", (400, 400), pixels) as im:
+            im.save(jpeg_buf, format="JPEG", quality=95)
+        raw_jpeg = jpeg_buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as workspace:
+            probe_doc = pymupdf.open()
+            p0 = probe_doc.new_page(width=200, height=200)
+            xref = p0.insert_image(pymupdf.Rect(0, 0, 100, 100), stream=raw_jpeg)
+            cs_key = probe_doc.xref_get_key(xref, "ColorSpace")[1]
+            self.assertTrue(pp._pp_is_srgb_colorspace(probe_doc, "/DeviceRGB"))
+            self.assertTrue(pp._pp_is_srgb_colorspace(probe_doc, "/DeviceGray"))
+            self.assertFalse(pp._pp_is_srgb_colorspace(probe_doc, "bogus"))
+
+            srgb_cache = {}
+            self.assertTrue(pp._pp_is_srgb_colorspace(probe_doc, cs_key, srgb_cache))
+            self.assertTrue(srgb_cache[cs_key])
+
+            icc_xref, icc_bytes = pp._pp_icc_profile_stream(probe_doc, cs_key)
+            swapped = (
+                icc_bytes.replace(b"rXYZ", b"TMPX")
+                .replace(b"bXYZ", b"rXYZ")
+                .replace(b"TMPX", b"bXYZ")
+            )
+            probe_doc.update_stream(icc_xref, swapped)
+            self.assertFalse(pp._pp_is_srgb_colorspace(probe_doc, cs_key, {}))
+            probe_doc.close()
+
+            src_path = os.path.join(workspace, "icc_dup.pdf")
+            src = pymupdf.open()
+            for _ in range(2):
+                d = pymupdf.open()
+                d.new_page(width=200, height=200).insert_image(
+                    pymupdf.Rect(0, 0, 100, 100), stream=raw_jpeg
+                )
+                src.insert_pdf(d)
+                d.close()
+            src.save(src_path, garbage=0, deflate=True)
+            src.close()
+
+            settings = json.dumps({"jpegQuality": 65, "imageDpi": 100})
+            self.addCleanup(pp.pp_close, "icc_par")
+            pp.pp_open("icc_par", src_path, settings)
+            pp.pp_preserve_in_place("icc_par")
+            pp.pp_begin_finalize("icc_par", 100)
+            groups = json.loads(pp.pp_prepare_parallel_images("icc_par"))
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(len(groups[0]["duplicateXrefs"]), 1)
+
+    def test_masked_srgb_icc_jpeg_fast_path_preserves_appearance_and_gc(self):
+        import contextlib
+        import gc
+        import io
+        from unittest.mock import patch
+        from PIL import Image
+
+        w, h = 256, 256
+        gray_rgb = bytes(
+            c
+            for y in range(h)
+            for x in range(w)
+            for v in (((x + y) // 2) % 256,)
+            for c in (v, v, v)
+        )
+        color_rgb = bytes(
+            c
+            for y in range(h)
+            for x in range(w)
+            for c in ((x * 3) % 256, (y * 2) % 256, ((x ^ y) * 2) % 256)
+        )
+        alpha_bytes = bytes((x + y) // 2 for y in range(h) for x in range(w))
+        mask_png = pymupdf.Pixmap(pymupdf.csGRAY, w, h, alpha_bytes, False).tobytes("png")
+
+        for label, rgb_bytes, codec_limit in [
+            ("gray_shadow_normal", gray_rgb, None),
+            ("color_cutout_normal", color_rgb, None),
+            ("color_cutout_draft_gt_limit", color_rgb, 100),
+        ]:
+            buf = io.BytesIO()
+            with Image.frombytes("RGB", (w, h), rgb_bytes) as im:
+                im.save(buf, format="JPEG", quality=98)
+            with self.subTest(label=label), pymupdf.open() as doc:
+                page = doc.new_page(width=100, height=100)
+                page.draw_rect(page.rect, fill=(0.9, 0.9, 0.9))
+                page.insert_image(page.rect, stream=buf.getvalue(), mask=mask_png)
+                before = page.get_pixmap().samples
+                if codec_limit is not None:
+                    with patch.object(pp, "_PP_MAX_CODEC_PIXELS", codec_limit):
+                        pp._pp_downsample_images(doc, 80, 78)
+                else:
+                    pp._pp_downsample_images(doc, 80, 78)
+                with pymupdf.open(
+                    stream=doc.tobytes(**pp._PP_IMAGE_SAVE_OPTIONS), filetype="pdf"
+                ) as saved:
+                    img = saved[0].get_images(full=True)[0]
+                    self.assertEqual(img[2:4], (128, 128))
+                    self.assertGreater(img[1], 0)
+                    saved_mask = pymupdf.Pixmap(saved, img[1])
+                    self.assertEqual((saved_mask.width, saved_mask.height), (128, 128))
+                    del saved_mask
+                    after = saved[0].get_pixmap().samples
+                    mean_diff = sum(abs(a - b) for a, b in zip(before, after)) / len(before)
+                    self.assertLess(mean_diff, 4.0)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            gc.collect()
+        self.assertEqual(stderr.getvalue(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

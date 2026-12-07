@@ -11,8 +11,8 @@ import { type WorkerInbound } from '../types';
  * which also ran the worker from a blob. Pyodide and Tesseract are still pulled
  * from the CDN at runtime inside the worker.
  */
-export function createPixelpressWorker(): Worker {
-  return new PixelpressWorker({ name: 'pixelpress' });
+export function createPixelpressWorker(name = 'pixelpress'): Worker {
+  return new PixelpressWorker({ name });
 }
 
 /** Typed `postMessage` wrapper so callers can't send an unknown message shape. */

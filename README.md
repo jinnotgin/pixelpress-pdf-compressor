@@ -85,6 +85,12 @@ Python lives in `workers/pixelpress.py` and is pulled in as a raw string
 (`import PYTHON_SOURCE from './pixelpress.py?raw'`), so it stays readable and
 lints as real Python.
 
+For speed while staying within WebAssembly's memory budget:
+
+- **Zero-copy input & staged memory**: `File` inputs mount directly via Pyodide `WORKERFS` (with OPFS staging as fallback), avoiding upfront whole-file buffer duplication.
+- **Fast Python/Pillow codecs & analysis**: `pixelpress.py` routes opaque and masked sRGB/sRGB-equivalent `/ICCBased` JPEGs through Pillow (`libjpeg-turbo` + `reduce()`), extracts grayscale directly when channels match, pre-screens lossless candidates with a strip `zlib` check, analyzes each page from a single `TextPage` + cached `DisplayList`, and runs vectorized dark-stroke detection and separable 3x3 rank filtering.
+- **Adaptive multi-worker & OCR pools**: When multi-core headroom is available, `use-compression-queue.ts` and `pixelpress.worker.ts` pre-warm dual-mode `pixelpress-helper-*` workers wired via `MessageChannel` (coordinated by `utils/worker-pool.ts`) to parallelize multi-page flattening, deduplicated native and mixed-document image candidate encoding, and pipelined multi-worker Tesseract OCR, falling back to the single worker on smaller jobs or tight memory budgets.
+
 ### Inspecting strategy reports
 
 Open the browser developer tools, select **Console**, and filter for
@@ -156,4 +162,6 @@ never include filenames, extracted text, page images, or PDF bytes.
   accessibility tags, bookmarks, and page labels. When compression does not beat
   the source size, PixelPress returns the original instead.
 - Requires a modern browser with module Web Workers and `SharedArrayBuffer`-free
-  Pyodide (no COOP/COEP headers needed).
+  Pyodide (no COOP/COEP headers needed); helper workers and OCR pools coordinate
+  over transferable `MessageChannel` / `ArrayBuffer` messages and gracefully fall
+  back to single-worker execution if constrained.
