@@ -1,3 +1,4 @@
+import logo from '@/assets/favicon.svg';
 import { Icon } from '@/components/ui/icon';
 
 import { IMAGE_DETAIL_OPTIONS, OCR_LANGUAGE_OPTIONS } from '../config';
@@ -62,9 +63,7 @@ export function SettingsPanel({
   return (
     <aside className={`settings-panel ${open ? 'open' : ''}`} aria-label="Compression settings">
       <div className="brand-row">
-        <div className="brand-mark">
-          <Icon name="compress" size={21} />
-        </div>
+        <img className="brand-mark" src={logo} alt="" width={36} height={36} />
         <div className="brand-copy">
           <h1 className="brand-name">PixelPress</h1>
           <p className="brand-mode">Local PDF Compressor</p>

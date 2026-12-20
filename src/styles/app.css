@@ -27,11 +27,6 @@
 .brand-mark {
   width: 36px;
   height: 36px;
-  display: grid;
-  place-items: center;
-  border-radius: 9px;
-  color: var(--accent-ink);
-  background: var(--accent);
   flex: 0 0 auto;
 }
 
